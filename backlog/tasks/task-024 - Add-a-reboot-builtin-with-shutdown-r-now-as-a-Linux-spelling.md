@@ -1,10 +1,11 @@
 ---
 id: TASK-024
 title: 'Add a reboot builtin, with shutdown -r now as a Linux spelling'
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - Lance
 created_date: '2026-11-17 05:14'
-updated_date: '2026-11-18T07:47:00Z'
+updated_date: '2026-11-20T23:29:00Z'
 labels:
   - shell
   - builtin
@@ -23,8 +24,20 @@ documentation:
 modified_files:
   - src/sshd_builtins.c
   - src/sshd.c
+  - src/sshd_session.c
+  - src/sftp_server.c
+  - src/sh_shutdown_args.c
+  - src/sh_reboot.c
+  - include/sshd.h
+  - include/sftp_server.h
+  - include/sh_shutdown_args.h
+  - include/sh_reboot.h
+  - CMakeLists.txt
   - README.md
   - docs/vcmd.md
+  - AGENTS.md
+  - scripts/test_sh_shutdown_args.c
+  - scripts/test_sh_reboot.c
 priority: medium
 ordinal: 55000
 ---
@@ -96,3 +109,49 @@ Register both rows in builtins[] in alphabetical position: 'reboot' between 'pwd
 - [ ] #14 The command's own output and README state that nothing relaunches the server after the reset and the app must be started by hand.
 - [ ] #15 help lists both verbs with their usage, builtins[] stays alphabetically sorted, and task build is clean.
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+# Plan (2026-11-20, after reading the current tree)
+
+## Shape
+Two thin frontends over one engine, like wget over the curl engine: 'reboot' and 'shutdown' parse, then both call the same arm/cancel path in sshd_builtins.c. Two pure, host-tested modules carry the logic; everything that touches libssh or scePower stays in the server files.
+
+## New files
+1. include/sh_shutdown_args.h + src/sh_shutdown_args.c - the argument parser, no Vita APIs.
+   sh_shutdown_parse(int is_shutdown, argc, argv, sh_reboot_args_t *a, char *msg, size_t msglen)
+   -> 0 armed, 1 usage (msg empty), -1 refusal with msg. Verb = NOW | AT(delay_s) | CANCEL, plus force_battery.
+   reboot: 'now' | '+N' | 'cancel' | '-f'; bare 'reboot' = usage that says it deliberately does nothing.
+   shutdown: requires '-r' (or '-c'); maps '-k' and '-t N' to what scheduling already does; refuses '-h' '-P' '-H' '-p' 'halt' 'poweroff' with the no-power-off reason; refuses any other flag BY NAME.
+2. include/sh_reboot.h + src/sh_reboot.c - the schedule, sh_listen.c's shape: init/arm/cancel/state/take_warn/enter_closing/due_to_fire, all taking now_us, no I/O and no Vita APIs. WARN_BEFORE_US 5 s, FLUSH_GRACE_US 5 s.
+3. scripts/test_sh_shutdown_args.{c,py} and scripts/test_sh_reboot.{c,py} - ASan/UBSan host tests, run under timeout, written first (TDD). test_sh_reboot sweeps every sequence of events against a model, like test_sh_listen.py.
+
+## Touched files
+4. src/sshd_builtins.c - cmd_reboot, cmd_shutdown, reboot_run(s, tool, args, typed): guards then arm. Guards, refusal for 'now' and warning for '+N': staged update (stat VPK_UPDATE_READY, then any entry under VPK_UPDATE_ROOT; no override), low battery (scePowerIsLowBattery, override '-f', documented), in-flight sftp (sh_server_transfer_pending()). sh_console_log the intent with the peer and the words as typed BEFORE anything else prints. Prints the session count and that nothing relaunches the app. Rows: reboot between pwd and rm (TASK-023.04 has not landed, so no quit row yet), shutdown between rmdir and stat.
+5. src/sshd.c - static volatile sh_reboot_t; the loop step after dopoll: take_warn -> broadcast, due -> enter_closing + broadcast + sh_session_request_exit(sh, 0) on every slot, then fire when no sessions are left or the grace expired. scePowerRequestColdReset() ONLY here, never inline in a builtin; if it returns, log the code and stop, no retry. Exports for the builtins: sh_server_reboot_arm/cancel/closing, sh_server_session_count, sh_server_broadcast, sh_server_transfer_pending.
+6. src/sshd_session.c - a bounded per-session notice the pump drains at the top of its pass, so a broadcast reaches every client through the paced chan_write path and lands before the exit-status/close sequence. The exec branch treats sh_server_reboot_closing() like sh_vpk_pending(): wait for the client's channel close before the slot is freed, which is what makes scripted 'ssh host "reboot now"' exit 0.
+7. include/sftp_server.h + src/sftp_server.c - sh_sftp_transfer_pending(): an open file slot or queued reply bytes. AC 9's answer is that it can be told cheaply.
+8. include/sshd.h - the new declarations. CMakeLists.txt - the two new server sources. README.md - both verbs in the command list and a section saying nothing relaunches the server after a reset. docs/vcmd.md - the guards and the sftp finding. AGENTS.md - the two new host tests in the list.
+
+## Risks
+- scePowerRequestColdReset() from an unsigned app is UNVERIFIED: report the returned code and stop rather than faking success (device run).
+- A builtin that never yields (grep over a huge file) delays the reset past the grace, because the loop cannot reach the fire path until the command returns; the yielding walkers stop because request_exit sets the flag sh_session_interrupted() reads. Document it.
+- Device runs (AC 1,3,4,5,6,7,8,10,11,12) need the home Vita; the host tests cover the parser and the schedule only.
+<!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+## Implemented 2026-11-20 -- host-verified, device run outstanding
+
+Code: `src/sh_shutdown_args.c` + header (the parser), `src/sh_reboot.c` + header (the schedule), `cmd_reboot`/`cmd_shutdown` and `reboot_run()` with the three guards in `src/sshd_builtins.c`, `reboot_step()` and the only `scePowerRequestColdReset()` call in `src/sshd.c`, the per-session notice queue drained by `sh_session_pump()` plus the exec close-wait in `src/sshd_session.c`, `sh_sftp_transfer_pending()` in `src/sftp_server.c`, declarations in `include/sshd.h` and `include/sftp_server.h`, the two new sources in `CMakeLists.txt`. Docs: README command list and the reboot/shutdown paragraphs, the `docs/vcmd.md` section answering AC 9, and AGENTS.md (host-test list, server source list, and a new platform rule that the reset is issued by the loop).
+
+Host-verified: both new suites pass under `timeout`, and `task build` produces both VPKs with no compiler warnings. That covers AC 13 and 14 outright and the parser half of 10 and 11; the device run covers AC 1, 3, 4, 5, 6, 7, 8, 10, 11, 12 and the `help` half of 15. No box is checked until the device run.
+
+Two decisions worth keeping:
+- `hold` in `sh_session_pump()` is `sh_vpk_pending() || (!s->shell && sh_server_reboot_pending())`. The first cut made it close a *shell* session whenever a reset was merely armed, so `reboot +90` would have hung up every session that finished a command inside the ninety seconds. A shell is now closed only through `exit_requested`; only an exec session takes the close-wait, which is what makes scripted `ssh host "reboot now"` exit 0.
+- The staged-update guard refuses on `VPK_UPDATE_READY` alone and only warns on leftover staging directories, because `sshd_updater.c` keeps the stage and `result.txt` after a successful promote on purpose, so leftovers without the marker are not evidence of an unfinished install.
+
+What the device run still has to answer: whether the public ScePower stub lets an unsigned app reset (the code logs the returned code and clears the plan rather than retrying, so the log line says it either way); whether the 5 s flush grace is enough for a large `cat` to reach the client before the reset; and whether `+90` lands within a poll pass of ninety seconds.
+<!-- SECTION:NOTES:END -->
