@@ -21,6 +21,14 @@ void sh_listen_failed(sh_listen_t *t, unsigned long long now_us)
     }
 }
 
+void sh_listen_address_returned(sh_listen_t *t, unsigned long long now_us)
+{
+    t->backoff_us = 0;
+    if (t->down) {
+        t->retry_at_us = now_us;
+    }
+}
+
 int sh_listen_due(const sh_listen_t *t, unsigned long long now_us)
 {
     return t->down && now_us >= t->retry_at_us;

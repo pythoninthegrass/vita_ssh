@@ -331,11 +331,14 @@ static void draw_console(vita2d_pgf *font, const sh_auth_t *auth,
 /* network                                                            */
 /* ------------------------------------------------------------------ */
 
+/* What the console shows while sceNetCtl has no address for us. The address moving off this and back is what says an outage ended. */
+#define NO_ADDRESS "0.0.0.0"
+
 static void local_ip(char *dst, size_t dstlen)
 {
     SceNetCtlInfo info;
 
-    snprintf(dst, dstlen, "0.0.0.0");
+    snprintf(dst, dstlen, NO_ADDRESS);
     memset(&info, 0, sizeof(info));
     if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) == 0 &&
         info.ip_address[0] != '\0') {
@@ -722,15 +725,21 @@ static void listener_rebuild(ssh_bind *bind, const sh_auth_t *auth, const char *
                    (int)ssh_bind_get_fd(*bind));
 }
 
-/* Re-reads the address so the screen and the ready line follow a network change; logs only when it moves. */
+/* Re-reads the address so the screen and the ready line follow a network change; logs only when it moves, and tells the listener schedule when an outage's address comes back. */
 static void refresh_ip(char *ip, size_t len)
 {
     char now_ip[64];
+    int was_none;
 
     local_ip(now_ip, sizeof(now_ip));
     if (strcmp(ip, now_ip) != 0) {
         sh_console_log("address changed: %s -> %s", ip, now_ip);
+        was_none = strcmp(ip, NO_ADDRESS) == 0;
         snprintf(ip, len, "%s", now_ip);
+        /* The address coming back is the first thing that says the outage is over. Without this the next rebuild waits out whatever backoff the outage earned, up to the cap, while a client that reconnects at once is still refused. */
+        if (was_none && strcmp(now_ip, NO_ADDRESS) != 0) {
+            sh_listen_address_returned(&listener_health, sceKernelGetProcessTimeWide());
+        }
     }
 }
 

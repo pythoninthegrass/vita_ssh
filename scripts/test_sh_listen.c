@@ -19,7 +19,7 @@ static const unsigned long long wait_after[] = {0,        500000,   1000000,  20
                                                 4000000,  8000000,  16000000, 30000000};
 #define WAITS ((int)(sizeof(wait_after) / sizeof(wait_after[0])))
 
-enum { EV_FAILED, EV_REBUILT, EV_ACCEPTED, EV_TICK_SMALL, EV_TICK_MEDIUM, EV_TICK_LONG, EV_COUNT };
+enum { EV_FAILED, EV_REBUILT, EV_ACCEPTED, EV_ADDR_BACK, EV_TICK_SMALL, EV_TICK_MEDIUM, EV_TICK_LONG, EV_COUNT };
 static const unsigned long long tick_us[] = {100000, 600000, 40000000};
 
 typedef struct {
@@ -44,6 +44,13 @@ static void apply(sh_listen_t *t, model_t *m, unsigned long long *now, int ev)
     case EV_ACCEPTED:
         sh_listen_accepted(t);
         m->failures_in_a_row = 0;
+        break;
+    case EV_ADDR_BACK:
+        sh_listen_address_returned(t, *now);
+        m->failures_in_a_row = 0;
+        if (m->down) {
+            m->retry_at = *now;
+        }
         break;
     default:
         *now += tick_us[ev - EV_TICK_SMALL];
@@ -159,6 +166,45 @@ static void test_rebuilt_keeps_backoff_until_accepted(void)
     CHECK(sh_listen_due(&t, 9000000));
 }
 
+/* AC1: an address that comes back while the listener is down makes the next attempt due at once, and the waits after it start over. */
+static void test_address_returned_retries_at_once(void)
+{
+    sh_listen_t t;
+    unsigned long long now = SH_LISTEN_BACKOFF_MAX_US;
+    int i;
+
+    sh_listen_init(&t);
+    for (i = 0; i < 10; i++) {
+        sh_listen_failed(&t, 0);
+    }
+    CHECK(!sh_listen_due(&t, now - 1));
+    sh_listen_address_returned(&t, now - 1);
+    CHECK(sh_listen_due(&t, now - 1));
+    /* The attempt that was due fails, and it is the sequence's first failure: its own retry is at once, the one after that is the first step. */
+    sh_listen_failed(&t, now);
+    CHECK(sh_listen_due(&t, now));
+    sh_listen_failed(&t, now);
+    CHECK(!sh_listen_due(&t, now + SH_LISTEN_BACKOFF_FIRST_US - 1));
+    CHECK(sh_listen_due(&t, now + SH_LISTEN_BACKOFF_FIRST_US));
+}
+
+/* The address coming back while the listener is up restarts the wait a rebuilt-but-unproven listener kept, without marking the listener down. */
+static void test_address_returned_while_up_keeps_the_listener_up(void)
+{
+    sh_listen_t t;
+
+    sh_listen_init(&t);
+    sh_listen_failed(&t, 0);
+    sh_listen_failed(&t, 0);
+    sh_listen_rebuilt(&t);
+    CHECK(!sh_listen_is_down(&t));
+    sh_listen_address_returned(&t, 1000000);
+    CHECK(!sh_listen_is_down(&t));
+    CHECK(!sh_listen_due(&t, 1000000));
+    sh_listen_failed(&t, 1000000);
+    CHECK(sh_listen_due(&t, 1000000));
+}
+
 int main(void)
 {
     test_fresh_is_up();
@@ -166,6 +212,8 @@ int main(void)
     test_failed_rebuild_waits();
     test_backoff_is_capped();
     test_rebuilt_keeps_backoff_until_accepted();
+    test_address_returned_retries_at_once();
+    test_address_returned_while_up_keeps_the_listener_up();
     sweep_all(7);
     if (failures != 0) {
         printf("%d check(s) failed\n", failures);

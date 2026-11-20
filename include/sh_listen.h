@@ -17,6 +17,9 @@ void sh_listen_init(sh_listen_t *t);
 /* The listener failed: an accept error, or a rebuild attempt that did not work. Marks it down and schedules the next attempt. */
 void sh_listen_failed(sh_listen_t *t, unsigned long long now_us);
 
+/* The network address came back after being gone. The waits were for the network, not for a stubborn listener, so a pending attempt is due now and the doubling starts over from its first step. */
+void sh_listen_address_returned(sh_listen_t *t, unsigned long long now_us);
+
 /* Nonzero when the listener is down and the time for the next attempt has come. */
 int sh_listen_due(const sh_listen_t *t, unsigned long long now_us);
 
