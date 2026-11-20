@@ -172,6 +172,8 @@ add_executable(${VITA_SERVER_NAME}
   src/sh_textops.c
   src/sh_curl_name.c
   src/sh_wget_args.c
+  src/sh_shutdown_args.c
+  src/sh_reboot.c
   src/sshd_curl.c
   src/sh_stdin.c
   src/vita_shims.c

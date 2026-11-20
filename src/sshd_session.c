@@ -118,6 +118,11 @@ struct sh_session {
     int in_pump; /* set while sh_session_pump() runs a command: only then may a write wait on the poll loop */
     int in_cb; /* set while on_channel_data() feeds the editor: a libssh callback, so no write may wait on the poll loop */
     sh_defer_t defer; /* what the editor wrote from a callback while a command ran; sh_session_pump() sends it when the command ends */
+    /* What the poll loop queued for this client (a reboot warning it did not ask for).
+     * Only sh_session_pump() sends it: a write from the loop itself could park the whole
+     * server in libssh's flush. All or nothing, like the deferred echo above. */
+    char notice[SH_NOTICE_MAX];
+    size_t notice_len;
     time_t close_started; /* when the channel close was started for an sftp session or an exit, 0 before */
     unsigned long long last_yield_us; /* system time of the last sh_session_yield() slice */
 
@@ -293,6 +298,53 @@ void sh_write(sh_session_t *s, const char *data, size_t len)
         return;
     }
     chan_write(s, data, len);
+}
+
+void sh_session_noticef(sh_session_t *s, const char *fmt, ...)
+{
+    char text[SH_NOTICE_MAX];
+    va_list ap;
+    int n;
+
+    if (s == NULL || s->finished) {
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return;
+    }
+    if ((size_t)n >= sizeof(text)) {
+        n = (int)sizeof(text) - 1; /* vsnprintf terminated what it did write */
+    }
+    if (s->notice_len + (size_t)n > sizeof(s->notice)) {
+        return; /* dropped whole: a warning that does not fit still ends in a closed channel */
+    }
+    memcpy(s->notice + s->notice_len, text, (size_t)n);
+    s->notice_len += (size_t)n;
+}
+
+/* Sends what the poll loop queued. Only ever called from sh_session_pump(), which is where
+ * waiting on the client's window is legal; in_pump is set here too for the call from the
+ * exec path, so the line goes out paced rather than parking libssh in a flush. */
+static void drain_notice(sh_session_t *s)
+{
+    int was_pumping;
+
+    if (s->notice_len == 0) {
+        return;
+    }
+    was_pumping = s->in_pump;
+    s->in_pump = 1;
+    chan_write(s, s->notice, s->notice_len);
+    s->in_pump = was_pumping;
+    s->notice_len = 0;
+}
+
+int sh_session_transfer_pending(const sh_session_t *s)
+{
+    return s != NULL && s->sftp != NULL && sh_sftp_transfer_pending(s->sftp);
 }
 
 int sh_session_redirect_start(sh_session_t *s, const char *sce_path,
@@ -1710,6 +1762,8 @@ int sh_session_pump(sh_session_t *s)
     if (s == NULL) {
         return 1;
     }
+    /* First, so a client that is about to be closed out is told why before its channel ends. */
+    drain_notice(s);
     if (s->exit_requested) {
         time_t now = time(NULL);
 
@@ -1768,7 +1822,7 @@ int sh_session_pump(sh_session_t *s)
             return 0;
         }
         {
-            int status;
+            int status, hold;
 
             /* Non-blocking for the length of the command, so a client that stops
              * reading can never park libssh in a flush; callbacks keep the
@@ -1776,6 +1830,16 @@ int sh_session_pump(sh_session_t *s)
             ssh_set_blocking(s->ssh, 0);
             s->in_pump = 1;
             status = sh_execute_line(s, line);
+            drain_notice(s); /* what the loop queued while this ran, before the exit status */
+
+            /* Only two things end a shell session here: `exit` and the updater handoff, which
+             * has to close the channel before the app exits. A scheduled reset is not one of
+             * them -- it closes sessions from the poll loop through exit_requested, which the
+             * top of this function handles, or every session that finished a command would hang
+             * up during the ninety seconds someone asked for. For an exec session it does buy
+             * the close-wait below: a scripted `ssh host "reboot now"` has to see exit status 0
+             * and a clean close, or its ssh reports 255 for a reset that worked. */
+            hold = sh_vpk_pending() || (!s->shell && sh_server_reboot_pending());
 
             if (!s->shell || sh_vpk_pending()) {
                 /* exec mode: the client asked for one command, so report its
@@ -1784,7 +1848,7 @@ int sh_session_pump(sh_session_t *s)
                  * reach the socket first or the tail of the output is lost. */
                 ssh_channel_request_send_exit_status(s->channel, status);
                 ssh_channel_send_eof(s->channel);
-                if (sh_vpk_pending()) {
+                if (hold) {
                     time_t start = time(NULL);
 
                     ssh_channel_close(s->channel);

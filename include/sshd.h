@@ -134,6 +134,15 @@ void sh_session_set_last_status(sh_session_t *s, int status);
 int sh_session_id(const sh_session_t *s);
 /* Ends the session after the running command, reporting status (0 to 255) to a shell client. */
 void sh_session_request_exit(sh_session_t *s, int status);
+/* What the poll loop may queue for one client at a time: two short lines per reset, the
+ * warning and the goodbye, for a client that never typed a command. */
+#define SH_NOTICE_MAX 512
+/* Queues a line to send this client from the poll loop -- the reboot warning it did not ask
+ * for. Nothing is written here: sh_session_pump() sends it, because only the pump may wait
+ * on the poll loop. A line that would not fit is dropped whole. */
+void sh_session_noticef(sh_session_t *s, const char *fmt, ...);
+/* Nonzero while this session has an sftp transfer mid-flight; see sh_sftp_transfer_pending(). */
+int sh_session_transfer_pending(const sh_session_t *s);
 const char *sh_session_user(const sh_session_t *s);
 const char *sh_session_peer(const sh_session_t *s);
 /* Nonzero once a password or key login has succeeded. */
@@ -241,6 +250,27 @@ int sh_auth_check_password(const sh_auth_t *auth, const char *user,
  * read. Only from a command run by sh_session_pump(), never from a libssh
  * callback: the poll loop is not reentrant from inside its own callbacks. */
 void sh_server_poll_slice(int ms);
+
+/* --- the scheduled reset (sshd.c, over the schedule in sh_reboot.c) --- */
+
+/* Only the poll loop calls scePowerRequestColdReset(). The client has to receive its
+ * message, its exit status and a clean channel close before the SoC resets, and a
+ * command may not sleep to buy that time, so the builtin records intent here and the
+ * loop acts on it once the sessions have flushed or the flush grace has run out. */
+int sh_server_reboot_arm(long delay_s); /* 0 armed, -1 when a reset is already pending */
+int sh_server_reboot_cancel(void);      /* 0 cancelled one, -1 none pending, -2 the reset has begun */
+/* Nonzero from the moment a reset is armed until it is issued or cleared: an exec session
+ * holds its channel open for the client's close meanwhile, as it does for the updater
+ * handoff, which is what makes a scripted 'ssh host "reboot now"' exit 0. */
+int sh_server_reboot_pending(void);
+/* Sessions that have logged in: everyone a reset takes down with it, and what the
+ * command reports when it schedules one. */
+int sh_server_session_count(void);
+/* Nonzero while any session has an sftp transfer mid-flight. */
+int sh_server_transfer_pending(void);
+/* Queues the same line in every logged-in session, to be sent by their next pump: a
+ * reboot warning reaches people who did not ask for it. Only from the poll loop. */
+void sh_server_broadcast(const char *fmt, ...);
 
 /* --- the Vita's own screen (console code in sshd.c) --- */
 

@@ -231,6 +231,33 @@ still lets the Vita talk to itself, and the `:1339` surface answered instantly f
 inside the device while it was unreachable from outside for the whole of a debugging
 session.
 
+## What a reset does to a transfer in flight
+
+`reboot` and `shutdown -r` (TASK-024) refuse an immediate reset while an sftp transfer is
+mid-flight, which asked the question this section answers: **can the server tell, cheaply?**
+Yes. `sh_sftp_transfer_pending()` in `src/sftp_server.c` reads state the session already keeps,
+with no syscall and no lock:
+
+| Signal | What it means | Counts as a transfer |
+| --- | --- | --- |
+| `files[].fd >= 0` | a file handle is open — an upload's `NAME.part`, or a download's read position | yes, for the whole transfer |
+| `out_len > out_off` | reply bytes are queued for the client, on their way out | yes |
+| `busy` | a packet is inside the stock handler, or `drain_out()` is writing | yes |
+| `dirs[].used` | a directory handle is open | **no** — a client leaves one open while it browses, and a listing risks nothing |
+
+The file slot is the one that matters: it stays open across the whole life of a `get` or `put`,
+so an idle gap between packets cannot hide a transfer that is still going. That is what makes
+the guard worth having rather than theatrical — an interrupted write is exactly how a silently
+short file appears (TASK-022), and a reset is an interruption nobody can answer.
+
+So `reboot now` refuses it, with no override, because waiting is the answer and `reboot +90` is
+how to ask for it; a scheduled reset warns instead. Two consequences worth knowing from the
+other side, both visible in `sshd.log`: the guard asks every session, not just the one typing,
+so a third party's `scp` can stop your reset; and the check runs at schedule time only, so a
+transfer started *after* a `reboot +90` is not caught and will be cut off when the sessions are
+closed out. That is the same trade Linux's `shutdown` makes, and it is the reason the warning
+names the peer that scheduled the reset.
+
 ## Prior art
 
 | Project | What came from it |

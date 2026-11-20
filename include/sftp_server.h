@@ -46,4 +46,11 @@ int sh_sftp_pump(sh_sftp_t *sftp, const sh_fsctx_t *fs);
  * uploads that never finished. */
 void sh_sftp_free(sh_sftp_t *sftp);
 
+/* Nonzero while this transfer is mid-flight: a file handle is open (an upload's
+ * .part, or a download's read position), or reply bytes are still queued for the
+ * client. A directory handle does not count -- a client leaves one open while it
+ * browses, and nothing is at risk in a listing. Only asked when a reset is being
+ * scheduled, to say what a reset would interrupt. */
+int sh_sftp_transfer_pending(const sh_sftp_t *sftp);
+
 #endif /* SFTP_SERVER_H_VITA */

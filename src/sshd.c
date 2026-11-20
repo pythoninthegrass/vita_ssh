@@ -50,6 +50,7 @@
 
 #include "network.h"
 #include "sh_listen.h"
+#include "sh_reboot.h"
 
 /*
  * scePowerSetIdleTimerCount() is not in psp2/power.h, but the ScePower stub the
@@ -480,6 +481,119 @@ void sh_server_poll_slice(int ms)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* the scheduled reset                                                */
+/* ------------------------------------------------------------------ */
+
+/* What 'reboot' and 'shutdown' arm and the loop acts on. Only this thread ever touches it:
+ * a builtin runs here too, inside sh_session_pump(), so nothing needs a lock. */
+static sh_reboot_t reboot_plan;
+
+int sh_server_reboot_arm(long delay_s)
+{
+    return sh_reboot_arm(&reboot_plan, (unsigned long long)sceKernelGetProcessTimeWide(), delay_s);
+}
+
+int sh_server_reboot_cancel(void)
+{
+    return sh_reboot_cancel(&reboot_plan);
+}
+
+int sh_server_reboot_pending(void)
+{
+    /* pending, not closing: the pass that armed the reset has not begun the close yet, and an
+     * exec running on that pass has to hold its channel open already. */
+    return reboot_plan.pending;
+}
+
+/* Sessions that have logged in: the people a reset takes down with it. A slot still at the
+ * banner or the login prompt has nothing to flush, so it is not counted and never delays the
+ * reset -- the flush grace below bounds every case. */
+int sh_server_session_count(void)
+{
+    int i, n = 0;
+
+    for (i = 0; i < SSHD_MAX_SESSIONS; i++) {
+        if (slots[i].used && sh_session_authenticated(slots[i].sh)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+int sh_server_transfer_pending(void)
+{
+    int i;
+
+    for (i = 0; i < SSHD_MAX_SESSIONS; i++) {
+        if (slots[i].used && sh_session_transfer_pending(slots[i].sh)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void sh_server_broadcast(const char *fmt, ...)
+{
+    char text[SH_NOTICE_MAX];
+    va_list ap;
+    int i;
+
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    for (i = 0; i < SSHD_MAX_SESSIONS; i++) {
+        if (slots[i].used && sh_session_authenticated(slots[i].sh)) {
+            sh_session_noticef(slots[i].sh, "%s", text);
+        }
+    }
+}
+
+/* The reset itself, from the poll loop: scePowerRequestColdReset() is never called anywhere
+ * else, because the client still has to receive its message, its exit status and a clean
+ * channel close, and a command may not sleep to buy that time. */
+static void reboot_step(void)
+{
+    unsigned long long now = (unsigned long long)sceKernelGetProcessTimeWide();
+    long left;
+    int i;
+
+    if (!reboot_plan.pending) {
+        return;
+    }
+    if (sh_reboot_take_warn(&reboot_plan, now)) {
+        left = sh_reboot_remaining(&reboot_plan, now);
+        sh_console_log("reboot: %d s until the reset", (int)left);
+        sh_server_broadcast("reboot: the device resets in %ld s. Nothing starts the server again after "
+                            "it: someone has to press its icon on the Vita.\n",
+                            left);
+    }
+    if (sh_reboot_state(&reboot_plan, now) == SH_REBOOT_CLOSING &&
+        sh_reboot_begin_close(&reboot_plan, now) == 0) {
+        sh_console_log("reboot: closing %d session(s)", sh_server_session_count());
+        sh_server_broadcast("reboot: the device is resetting now. Nothing starts the server again after "
+                            "it: someone has to press its icon on the Vita.\n");
+        for (i = 0; i < SSHD_MAX_SESSIONS; i++) {
+            if (slots[i].used && sh_session_authenticated(slots[i].sh)) {
+                /* Ends the session the way `exit` does: exit status 0, EOF, close. A client
+                 * that reads that sequence gets 0 from its ssh rather than 255. */
+                sh_session_request_exit(slots[i].sh, 0);
+            }
+        }
+    }
+    if (sh_reboot_fire_due(&reboot_plan, now, sh_server_session_count())) {
+        int rc;
+
+        sh_console_log("reboot: issuing scePowerRequestColdReset()");
+        rc = scePowerRequestColdReset();
+        /* Whether the public stub lets an unsigned app reset is UNVERIFIED, so the code is
+         * reported rather than assumed: if this line says anything but 0x00000000 the reset
+         * did not happen and asking again would only spin. */
+        sh_console_log("reboot: scePowerRequestColdReset returned 0x%08x", (unsigned)rc);
+        sh_reboot_clear(&reboot_plan);
+    }
+}
+
 /* The slot that has waited longest without a login, or -1 when every open session has logged in. */
 static int slot_oldest_preauth(void)
 {
@@ -760,6 +874,9 @@ static void server_loop(ssh_bind *bind, const sh_auth_t *auth, vita2d_pgf *font)
 
     (void)auth;
 
+    /* No reset is pending until somebody types the word. */
+    sh_reboot_init(&reboot_plan);
+
     local_ip(ip, sizeof(ip));
     sh_console_log("ready: ssh any@%s -p %d", ip, listen_port);
     sh_console_log("poll: watching listener fd %d", (int)ssh_bind_get_fd(*bind));
@@ -821,6 +938,9 @@ static void server_loop(ssh_bind *bind, const sh_auth_t *auth, vita2d_pgf *font)
             }
             slot_reap_closed(i, "");
         }
+        /* After the pumps: a running command has to return before its session can be closed
+         * out, and the reset must not be issued while output is still on its way to a client. */
+        reboot_step();
         if (start_pressed()) {
             sh_console_log("START held: stopping");
             break;
@@ -838,7 +958,9 @@ static void server_loop(ssh_bind *bind, const sh_auth_t *auth, vita2d_pgf *font)
              * server holding it awake until the battery is flat. */
             if (now >= next_power_tick) {
                 refresh_ip(ip, sizeof(ip));
-                if (count_sessions() > 0 || !scePowerIsLowBattery()) {
+                /* A pending reset counts as a reason to stay awake even on a low battery: a
+                 * device that falls asleep before the reset fires never comes back on its own. */
+                if (count_sessions() > 0 || reboot_plan.pending || !scePowerIsLowBattery()) {
                     power_tick();
                 }
                 next_power_tick = now + POWER_TICK_US;

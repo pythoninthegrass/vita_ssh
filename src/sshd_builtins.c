@@ -24,6 +24,7 @@
 #include "sh_headtail.h"
 #include "sh_awk.h"
 #include "sh_sed.h"
+#include "sh_shutdown_args.h"
 #include "sh_textops.h"
 #include "sh_wget_args.h"
 
@@ -45,8 +46,10 @@
 #include <sys/socket.h>
 
 #include <psp2/io/devctl.h>
+#include <psp2/power.h>
 
 #include "sshd_sysinfo.h"
+#include "vpk_update.h"
 
 #ifndef NAME_MAX
 #define NAME_MAX 255
@@ -3818,6 +3821,255 @@ static int cmd_wget(sh_session_t *s, int argc, char **argv)
     return sshd_curl_run(s, &o);
 }
 
+/* ------------------------------------------------------------------ */
+/* reboot and shutdown                                                */
+/* ------------------------------------------------------------------ */
+
+/* The reset itself lives in sshd.c: only the poll loop may call scePowerRequestColdReset(),
+ * so the client gets its message, its exit status and a clean channel close first. These two
+ * verbs parse, guard and arm. There is no prompt to have (a builtin never waits for a
+ * keystroke), so the guards below are the whole friction between a typed line and a reset. */
+
+enum { GUARD_OK, GUARD_WARN, GUARD_REFUSE };
+
+/* The words as typed, for sshd.log: 'shutdown -r +90' and 'reboot +90' are different lines to
+ * a reader afterwards. Bounded, and never truncated mid-word-sentence: the tail of a long
+ * command line is not evidence. */
+static void join_typed(char *dst, size_t cap, int argc, char **argv)
+{
+    size_t off = 0;
+    int i;
+
+    dst[0] = '\0';
+    for (i = 0; i < argc; i++) {
+        int n;
+
+        if (off + 1 >= cap) {
+            break;
+        }
+        n = snprintf(dst + off, cap - off, (i == 0) ? "%s" : " %s", argv[i]);
+        if (n < 0 || (size_t)n >= cap - off) {
+            break;
+        }
+        off += (size_t)n;
+    }
+}
+
+/* Whether a staged directory still holds anything. stat() first: opendir() on a missing path
+ * answers ENOTDIR, not ENOENT. */
+static int dir_has_entries(const char *sce_path)
+{
+    struct stat st;
+    struct dirent *ent;
+    DIR *d;
+    int found = 0;
+
+    if (stat(sce_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+    d = opendir(sce_path);
+    if (d == NULL) {
+        return 0;
+    }
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* Every guard answers in the same shape so the loop in reboot_run() can run them all: a verdict
+ * plus the sentence to show. force is -f, which only the battery guard honors -- for the others,
+ * waiting is the answer and an override would only hide what they exist to point at. */
+typedef int (*reboot_guard_fn)(int force, char *why, size_t cap);
+
+/* The updater's one-shot marker is what says a package is staged and has not been promoted:
+ * resetting between the stage and the promote leaves a stage and a marker in a state
+ * include/vpk_update.h does not describe. The stage directories alone are not that evidence,
+ * because sshd_updater.c keeps the stage and result.txt after a successful promote on purpose
+ * -- so leftovers without a marker are worth a sentence, not a refusal. */
+static int guard_staged_update(int force, char *why, size_t cap)
+{
+    struct stat st;
+
+    (void)force;
+    if (stat(VPK_UPDATE_READY, &st) == 0) {
+        snprintf(why, cap,
+                 "an update is staged and waiting to be promoted (%s exists); let 'vpk install' finish or delete the marker",
+                 VPK_UPDATE_READY);
+        return GUARD_REFUSE;
+    }
+    if (dir_has_entries(VPK_UPDATE_PKG) || dir_has_entries(VPK_UPDATE_HELPER) ||
+        dir_has_entries(VPK_THIRD_PKG)) {
+        snprintf(why, cap, "a package staged by an update that never finished is still under %s",
+                 VPK_UPDATE_ROOT);
+        return GUARD_WARN;
+    }
+    return GUARD_OK;
+}
+
+/* A device that dies mid-boot is the one failure nobody can recover remotely, so this one
+ * refuses and says how to get past it: an override that was not typed, and not documented, is
+ * the silence this guard exists to prevent. */
+static int guard_battery(int force, char *why, size_t cap)
+{
+    if (scePowerIsLowBattery() == 0) {
+        return GUARD_OK;
+    }
+    if (force) {
+        snprintf(why, cap, "the battery is low, and this reset was asked for anyway with -f");
+        return GUARD_WARN;
+    }
+    snprintf(why, cap,
+             "the battery is low and a device that dies mid-boot cannot be recovered over ssh; -f overrides this");
+    return GUARD_REFUSE;
+}
+
+/* An interrupted write is how a silently short file happens, so a transfer in flight is
+ * refused for 'now' rather than warned about. There is no override: waiting is the answer,
+ * and '+SECONDS' is how to ask for it. */
+static int guard_transfer(int force, char *why, size_t cap)
+{
+    (void)force;
+    if (!sh_server_transfer_pending()) {
+        return GUARD_OK;
+    }
+    snprintf(why, cap, "an sftp transfer is mid-flight; an interrupted write is how a silently short file happens");
+    return GUARD_REFUSE;
+}
+
+/* Reports one guard's finding and folds its verdict into the worst so far. A finding refuses an
+ * immediate reset and only warns for a scheduled one, because the delay is often exactly what
+ * resolves it. The first refusal's reason is kept for sshd.log. Every guard runs even after one
+ * refused: what a reader wants is the whole list of what was found, not the first thing in the
+ * way, and the command has not touched anything yet so there is no half-done state to stop at. */
+static void run_guard(sh_session_t *s, const char *verb, reboot_guard_fn guard, int force, int immediate,
+                      int *worst, char *refused, size_t refused_cap)
+{
+    char why[256];
+    int found = guard(force, why, sizeof(why));
+
+    if (found == GUARD_OK) {
+        return;
+    }
+    if (immediate && found == GUARD_REFUSE) {
+        sh_eprintf(s, "%s: %s\n", verb, why);
+        if (refused[0] == '\0') {
+            snprintf(refused, refused_cap, "%s", why);
+        }
+    } else {
+        sh_eprintf(s, "%s: warning: %s\n", verb, why);
+    }
+    if (found > *worst) {
+        *worst = found;
+    }
+}
+
+static int reboot_run(sh_session_t *s, const char *verb, const sh_shutdown_args_t *a, int argc, char **argv)
+{
+    char typed[200];
+    char refused[256];
+    int immediate = (a->verb == SH_SHUTDOWN_NOW);
+    int worst = GUARD_OK;
+    int sessions;
+
+    if (a->verb == SH_SHUTDOWN_CANCEL) {
+        int rc = sh_server_reboot_cancel();
+
+        if (rc == 0) {
+            sh_console_log("%s: %s cancelled the scheduled reset", verb, sh_session_peer(s));
+            sh_printf(s, "%s: the scheduled reset is cancelled.\n", verb);
+            return 0;
+        }
+        if (rc == -2) {
+            sh_eprintf(s, "%s: the reset has already begun, it is too late to cancel\n", verb);
+            return 1;
+        }
+        sh_eprintf(s, "%s: no reset is scheduled\n", verb);
+        return 1;
+    }
+
+    join_typed(typed, sizeof(typed), argc, argv);
+    refused[0] = '\0';
+    run_guard(s, verb, guard_staged_update, 0, immediate, &worst, refused, sizeof(refused));
+    run_guard(s, verb, guard_battery, a->force_battery, immediate, &worst, refused, sizeof(refused));
+    run_guard(s, verb, guard_transfer, 0, immediate, &worst, refused, sizeof(refused));
+    if (worst == GUARD_REFUSE) {
+        sh_console_log("%s: %s refused `%s`: %s", verb, sh_session_peer(s), typed, refused);
+        return 1;
+    }
+
+    if (sh_server_reboot_arm(a->delay_s) != 0) {
+        sh_eprintf(s, "%s: a reset is already scheduled; '%s cancel' aborts it\n", verb, verb);
+        return 1;
+    }
+    sessions = sh_server_session_count();
+    /* Before any output, and before the reset this makes possible: if the device never comes
+     * back, this line is the only evidence anyone has of what was asked and by whom. */
+    sh_console_log("%s: %s asked for `%s` (%d session(s) connected)", verb, sh_session_peer(s), typed,
+                   sessions);
+
+    if (immediate) {
+        sh_printf(s, "%s: the device resets as soon as the sessions have closed.\n", verb);
+    } else {
+        sh_printf(s, "%s: the device resets in %ld s.\n", verb, a->delay_s);
+        /* Linux's shutdown broadcasts at schedule time and again just before; the loop sends
+         * the second one when the reset is inside the warning window. */
+        sh_server_broadcast("%s: a reset was scheduled in %ld s by %s. Nothing starts the server again "
+                            "after it: someone has to press its icon on the Vita.\n",
+                            verb, a->delay_s, sh_session_peer(s));
+    }
+    sh_printf(s, "%d session(s) connected; every one of them goes down with it.\n", sessions);
+    sh_printf(s, "Nothing restarts the server after the reset: someone has to press its icon on the Vita.\n");
+    return 0;
+}
+
+static void reboot_usage(sh_session_t *s, const char *verb)
+{
+    if (verb[0] == 'r') {
+        sh_eprintf(s, "usage: reboot now | +SECONDS | cancel [-f]\n");
+    } else {
+        sh_eprintf(s, "usage: shutdown -r now | -r +SECONDS | -c [-t SECONDS] [-f]\n");
+    }
+    sh_eprintf(s, "'now' resets as soon as the sessions have closed, '+90' resets in ninety seconds. No\n"
+                  "argument does nothing on purpose: there is no sudo in front of this shell, so the command\n"
+                  "line is the only thing between a typo and a reset. Nothing restarts the server afterwards.\n");
+}
+
+/* Both verbs are one engine: 'shutdown' is the Linux spelling, the same shape as wget over
+ * the curl engine. argv[0] is the word the user typed, which is what every message says. */
+static int reboot_cmd(sh_session_t *s, int argc, char **argv, int is_shutdown)
+{
+    sh_shutdown_args_t a;
+    const char *verb = is_shutdown ? "shutdown" : "reboot";
+    char msg[200];
+    int rc;
+
+    rc = sh_shutdown_parse(is_shutdown, argc, argv, &a, msg, sizeof(msg));
+    if (rc < 0) {
+        sh_eprintf(s, "%s: %s\n", verb, msg);
+        return 2;
+    }
+    if (rc > 0) {
+        reboot_usage(s, verb);
+        return 2;
+    }
+    return reboot_run(s, verb, &a, argc, argv);
+}
+
+static int cmd_reboot(sh_session_t *s, int argc, char **argv)
+{
+    return reboot_cmd(s, argc, argv, 0);
+}
+
+static int cmd_shutdown(sh_session_t *s, int argc, char **argv)
+{
+    return reboot_cmd(s, argc, argv, 1);
+}
+
 static int cmd_vpk(sh_session_t *s, int argc, char **argv)
 {
     sh_target_t t;
@@ -4435,10 +4687,14 @@ static const sh_builtin_t builtins[] = {
     {"mv", cmd_mv, "mv SRC... DST -- rename, copying across devices"},
     {"printenv", cmd_printenv, "printenv [NAME...] -- print variable values (all of env with no NAME; status 1 if one is unset)"},
     {"pwd", cmd_pwd, "pwd -- print the working directory"},
+    {"reboot", cmd_reboot,
+     "reboot now|+SECONDS|cancel [-f] -- reset the device; bare 'reboot' does nothing on purpose, and nothing restarts the server afterwards"},
     {"rm", cmd_rm, "rm [-r] [-f] PATH... -- delete; -r for directories"},
     {"rmdir", cmd_rmdir, "rmdir DIR... -- remove an empty directory"},
     {"sed", cmd_sed,
      "sed [-n] [-e SCRIPT]... [-f FILE] [SCRIPT] [FILE...] -- s/RE/TEXT/[g], d, p, q; -n quiet; no -i, addresses or hold space"},
+    {"shutdown", cmd_shutdown,
+     "shutdown -r now|-r +SECONDS|-c [-t SECONDS] [-f] -- the Linux spelling of reboot; -h/-P/-H/-p/halt/poweroff are refused, there is no power-off"},
     {"sort", cmd_sort,
      "sort [-n] [-r] [-u] [FILE] -- order lines, -n numeric, -r reverse, -u unique keys"},
     {"stat", cmd_stat, "stat PATH... -- size, mode and modification time"},

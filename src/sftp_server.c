@@ -1055,6 +1055,24 @@ int sh_sftp_pump(sh_sftp_t *s, const sh_fsctx_t *fs)
     return s == NULL || s->busy ? 0 : run_requests(s, fs);
 }
 
+int sh_sftp_transfer_pending(const sh_sftp_t *s)
+{
+    int i;
+
+    if (s == NULL) {
+        return 0;
+    }
+    if (s->busy || s->out_len > s->out_off) {
+        return 1; /* a packet is being handled, or a reply is on its way out */
+    }
+    for (i = 0; i < SFTP_MAX_FILES; i++) {
+        if (s->files[i].fd >= 0) {
+            return 1; /* an open handle: an upload's .part, or a download's read position */
+        }
+    }
+    return 0;
+}
+
 void sh_sftp_free(sh_sftp_t *s)
 {
     int i;
