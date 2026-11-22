@@ -43,13 +43,16 @@
 
 #include <psp2/ctrl.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/net/netctl.h>
 #include <psp2/power.h>
 #include <psp2/sysmodule.h>
 
 #include "network.h"
+#include "sh_fs.h"
 #include "sh_listen.h"
+#include "sh_path.h"
 #include "sh_reboot.h"
 
 /*
@@ -981,6 +984,70 @@ static void server_loop(ssh_bind *bind, const sh_auth_t *auth, vita2d_pgf *font)
 /* entry point                                                        */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The scratch directory's backing: one USER_RW memblock holding the RAM store,
+ * so /tmp consumes no persistent storage and a reboot or app exit forgets every
+ * byte of it. The block is kept for the whole life of the server thread; the
+ * process exit frees the memory with the rest of the app. Its failure stops
+ * nothing: everything the server needs lives on a real device, and the log line
+ * is there so a person knows why `cd /tmp` says ENODEV.
+ */
+static SceUID scratch_uid = -1;
+
+static void mount_scratch(void)
+{
+    size_t bytes = sh_tmp_store_arena_bytes(SH_TMP_DATA_BLOCKS);
+    /* sceKernelAllocMemBlock takes a size in whole pages: 563724 bytes was
+     * refused with 0x80024B05 (SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_SIZE) while
+     * the same app's page-sized NetMem block allocated fine. The store still
+     * gets the exact bytes it asked for, so its data quota is not padded with
+     * whatever the page round-up added. */
+    size_t alloc = bytes + (4096u - bytes % 4096u) % 4096u;
+    sh_tmp_store_t *fs;
+    void *base = NULL;
+    SceUID uid;
+
+    uid = sceKernelAllocMemBlock("vitasshd-tmp",
+                                 SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                                 (SceUInt32)alloc, NULL);
+    if (uid < 0) {
+        sh_console_log("warning: %s unavailable: cannot allocate %u bytes of RAM: 0x%08X",
+                       sh_tmp()->posix, (unsigned)alloc, (unsigned)uid);
+        return;
+    }
+    if (sceKernelGetMemBlockBase(uid, &base) < 0 || base == NULL) {
+        sh_console_log("warning: %s unavailable: cannot map the RAM block",
+                       sh_tmp()->posix);
+        sceKernelFreeMemBlock(uid);
+        return;
+    }
+    fs = sh_tmp_store_init(base, bytes);
+    if (fs == NULL) {
+        sh_console_log("warning: %s unavailable: store init refused the arena",
+                       sh_tmp()->posix);
+        sceKernelFreeMemBlock(uid);
+        return;
+    }
+    scratch_uid = uid;
+    sh_fs_mount(fs);
+    /* The store's own data quota, so this line and `df /tmp` say the same
+     * number; the arena is larger by the header and the page round-up. */
+    sh_console_log("%s: %u KiB RAM store, %u entries, %u handles; cleared on exit and reboot",
+                   sh_tmp()->posix, (unsigned)(sh_tmp_store_capacity(fs) / 1024),
+                   (unsigned)SH_TMP_ENTRY_MAX, (unsigned)SH_TMP_HANDLE_MAX);
+}
+
+/* Unmount before the arena goes away, so a resolve that races the shutdown
+ * refuses ENODEV rather than touching freed RAM. */
+static void unmount_scratch(void)
+{
+    sh_fs_mount(NULL);
+    if (scratch_uid >= 0) {
+        sceKernelFreeMemBlock(scratch_uid);
+        scratch_uid = -1;
+    }
+}
+
 static int server_thread(SceSize args, void *argp)
 {
     sh_auth_t auth;
@@ -1038,6 +1105,9 @@ static int server_thread(SceSize args, void *argp)
     sh_console_log("libssh log: level %d, callback %s", ssh_get_log_level(),
                    ssh_get_log_callback() == NULL ? "unset" : "set");
 
+    /* The scratch directory exists before the first session, so `cd /tmp` finds a
+     * directory -- or says plainly that it cannot. */
+    mount_scratch();
     if (ssh_init() != SSH_OK) {
         sh_console_log("error: ssh_init failed");
     } else if (sh_auth_prepare(&auth) != 0) {
@@ -1082,6 +1152,7 @@ static int server_thread(SceSize args, void *argp)
             slot_free(i);
         }
     }
+    unmount_scratch();
     if (poll_event != NULL) {
         ssh_event_free(poll_event);
     }

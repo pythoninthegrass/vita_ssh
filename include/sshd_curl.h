@@ -28,10 +28,12 @@ typedef struct {
     int silent;            /* -s */
     int show_errors;       /* -S */
     int insecure;          /* -k */
-    /* Resolves a file name to its device path and checks the place is writable; 0, or -1 after
-     * printing the reason. Called before the transfer for a name known up front, and again once
-     * headers are in when -J chooses the name. */
-    int (*resolve_out)(void *ctx, const char *name, char *sce, size_t cap);
+    /* Resolves a file name to the POSIX path it will be written at and checks
+     * the place is writable; 0, or -1 after printing the reason. Called before
+     * the transfer for a name known up front, and again once headers are in
+     * when -J chooses the name. The engine resolves that path through the
+     * session's fsctx, so a device file and a scratch file both work. */
+    int (*resolve_out)(void *ctx, const char *name, char *posix, size_t cap);
     void *ctx;
 } sshd_curl_opts_t;
 

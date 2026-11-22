@@ -1,6 +1,8 @@
 /* The HTTP(S) download engine behind curl; see include/sshd_curl.h. */
 #include "sshd_curl.h"
 #include "sh_curl_name.h"
+#include "sh_fs.h"
+#include "sh_path.h"
 
 #include <curl/curl.h>
 
@@ -34,8 +36,8 @@ typedef struct {
     const sshd_curl_opts_t *o;
     int to_file;
     int fd;
-    char final_sce[SH_SCE_PATH_MAX];
-    char part_sce[SH_SCE_PATH_MAX + 8];
+    char final_posix[SH_POSIX_PATH_MAX];
+    char part_posix[SH_POSIX_PATH_MAX + 8];
     char label[NAME_MAX + 1];
     char url_name[NAME_MAX + 1];
     char dispo[DISPO_MAX];
@@ -56,6 +58,16 @@ static int ensure_global_init(void)
         done = 1;
     }
     return 0;
+}
+
+/* Resolve one of the engine's POSIX paths through the session's fsctx, so a
+ * download to /tmp lands in the RAM store and one to a device keeps working. */
+static int curl_target(xfer_t *x, const char *path, sh_target_t *t)
+{
+    sh_fsctx_t fs;
+
+    sh_session_get_fsctx(x->s, &fs);
+    return sh_path_resolve(&fs, path, t);
 }
 
 /* The name the transfer's file gets: -o as typed, or the Content-Disposition or URL name for -O. */
@@ -87,15 +99,20 @@ static int choose_name(xfer_t *x, const char **name)
 static int open_target(xfer_t *x)
 {
     const char *name;
+    sh_target_t t;
 
-    if (choose_name(x, &name) != 0 || x->o->resolve_out(x->o->ctx, name, x->final_sce, sizeof(x->final_sce)) != 0)
+    if (choose_name(x, &name) != 0 || x->o->resolve_out(x->o->ctx, name, x->final_posix, sizeof(x->final_posix)) != 0)
         return -1;
-    if (snprintf(x->part_sce, sizeof(x->part_sce), "%s.part", x->final_sce) >= (int)sizeof(x->part_sce)) {
+    if (snprintf(x->part_posix, sizeof(x->part_posix), "%s.part", x->final_posix) >= (int)sizeof(x->part_posix)) {
         sh_eprintf(x->s, "%s: %s: %s\n", x->o->tool, name, strerror(ENAMETOOLONG));
         return -1;
     }
-    x->fd = open(x->part_sce, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (x->fd < 0) {
+    if (curl_target(x, x->part_posix, &t) != 0) {
+        sh_eprintf(x->s, "%s: %s: %s\n", x->o->tool, name, strerror(errno));
+        return -1;
+    }
+    x->fd = sh_fs_open(&t, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (x->fd == -1) {
         sh_eprintf(x->s, "%s: %s: %s\n", x->o->tool, name, strerror(errno));
         return -1;
     }
@@ -119,12 +136,12 @@ static size_t on_body(char *p, size_t size, size_t nmemb, void *user)
         sh_write(x->s, p, len);
         return len;
     }
-    if (x->fd < 0 && open_target(x) != 0) {
+    if (x->fd == -1 && open_target(x) != 0) {
         x->open_failed = 1;
         return 0;
     }
     while (put < len) {
-        ssize_t one = write(x->fd, p + put, len - put);
+        ssize_t one = sh_fs_write(x->fd, p + put, len - put);
 
         if (one <= 0) {
             x->write_errno = errno ? errno : EIO;
@@ -233,17 +250,27 @@ static void report(xfer_t *x, CURLcode rc, const char *host, const char *detail,
 
 static void finish_file(xfer_t *x, int ok)
 {
-    if (x->fd < 0)
+    sh_target_t part, final;
+
+    if (x->fd == -1)
         return;
-    close(x->fd);
+    sh_fs_close(x->fd);
     x->fd = -1;
-    if (!ok) {
-        unlink(x->part_sce);
+    if (curl_target(x, x->part_posix, &part) != 0) {
+        sh_eprintf(x->s, "%s: %s: %s\n", x->o->tool, x->label, strerror(errno));
         return;
     }
-    unlink(x->final_sce);
-    if (rename(x->part_sce, x->final_sce) != 0) {
-        sh_eprintf(x->s, "%s: %s: %s; the download is kept as %s\n", x->o->tool, x->label, strerror(errno), x->part_sce);
+    if (!ok) {
+        sh_fs_unlink(&part);
+        return;
+    }
+    if (curl_target(x, x->final_posix, &final) != 0) {
+        sh_eprintf(x->s, "%s: %s: %s\n", x->o->tool, x->label, strerror(errno));
+        return;
+    }
+    sh_fs_unlink(&final);
+    if (sh_fs_rename(&part, &final) != 0) {
+        sh_eprintf(x->s, "%s: %s: %s; the download is kept as %s\n", x->o->tool, x->label, strerror(errno), x->part_posix);
     }
 }
 
@@ -294,7 +321,7 @@ int sshd_curl_run(sh_session_t *s, const sshd_curl_opts_t *o)
     if (x->to_file && !o->head_only) {
         const char *name = o->out_arg ? o->out_arg : x->url_name;
 
-        if (o->resolve_out(o->ctx, name, x->final_sce, sizeof(x->final_sce)) != 0) {
+        if (o->resolve_out(o->ctx, name, x->final_posix, sizeof(x->final_posix)) != 0) {
             status = 1;
             goto out;
         }
@@ -343,7 +370,7 @@ int sshd_curl_run(sh_session_t *s, const sshd_curl_opts_t *o)
             goto out;
         }
         sh_session_yield(s);
-        if (x->fd >= 0 && !o->silent && time(NULL) - shown >= PROGRESS_S) {
+        if (x->fd != -1 && !o->silent && time(NULL) - shown >= PROGRESS_S) {
             progress(x, easy, 0);
             shown = time(NULL);
         }
@@ -360,11 +387,11 @@ int sshd_curl_run(sh_session_t *s, const sshd_curl_opts_t *o)
             rc = m->data.result;
     }
     curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &http);
-    if (rc == CURLE_OK && x->to_file && !o->head_only && x->fd < 0 && !x->open_failed && open_target(x) != 0) {
+    if (rc == CURLE_OK && x->to_file && !o->head_only && x->fd == -1 && !x->open_failed && open_target(x) != 0) {
         rc = CURLE_WRITE_ERROR; /* an empty body still creates the file */
         x->open_failed = 1;
     }
-    if (x->to_file && !o->silent && !o->head_only && x->fd >= 0)
+    if (x->to_file && !o->silent && !o->head_only && x->fd != -1)
         progress(x, easy, 1);
     if (rc == CURLE_OK) {
         finish_file(x, 1);

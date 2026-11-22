@@ -156,6 +156,8 @@ add_executable(${VITA_SERVER_NAME}
   src/sshd_sysinfo.c
   src/sftp_server.c
   src/sh_path.c
+  src/sh_fs.c
+  src/sh_tmp_store.c
   src/sh_alias.c
   src/sh_env.c
   src/sh_expand.c
@@ -211,7 +213,6 @@ target_link_options(${VITA_SERVER_NAME} PRIVATE
   -Wl,--wrap=truncate
   -Wl,--wrap=statvfs
   -Wl,--wrap=ssh_channel_write
-  -Wl,--wrap=realpath
   -Wl,-T,${CMAKE_SOURCE_DIR}/cmake/vita_seg0_slack.ld
 )
 

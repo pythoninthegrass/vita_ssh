@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-11-17 03:38'
-updated_date: '2026-11-18T07:47:00Z'
+updated_date: '2026-11-22T00:14:00Z'
 labels:
   - shell
   - path-layer
@@ -28,17 +28,9 @@ ordinal: 43000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Both names answer ENOENT today, and that is deliberate: an unknown first component is ENOENT, with no fallback to a default device, because a fallback turns a typo into a file on the wrong device. This task makes the two exceptions everyone expects, and only these two.
+Provide the standard shell paths /dev and /tmp without weakening the resolver's unknown-device behavior. /dev exposes null, zero, and urandom. /tmp is bounded, volatile scratch shared by vitasshd sessions; ur0 is persistent internal storage and is not a backing store. TASK-019.01 covers the shell and shared store, TASK-019.02 covers /dev, and TASK-019.03 exposes the same scratch files over SFTP.
 
-Already available, and the reason this is feasible at all: / is already a synthetic entry in the path layer (SH_TARGET_ROOT, a listing of the device table rather than a directory), so a path that is not a device has precedent. ur0: is already in the device table marked writable (src/sh_path.c) and sshd_hostkey.c already depends on it being writable and volatile -- RAM-backed, forgotten on reboot -- which is /tmp semantics exactly. And --wrap=open plus --wrap=stat are already on the server's link line, with __wrap_open() falling through to __real_open() whenever no SFTP session is active -- which is every call the builtin shell makes. Every open() in the server binary already passes through a function of ours.
-
-Decisions already made with the user, do not re-litigate: /tmp is the ur0: RAM disk, not a persistent directory on ux0: (a /tmp that survives a reboot is scratch space wearing the wrong name); /dev supplies null, zero and urandom.
-
-Two hazards to respect, both from rules already paid for in AGENTS.md:
-1. --wrap rewrites calls made inside libc itself, which is what produced the opendir double-translation bug. Synthetic devices must be recognized by file descriptor, never by re-translating a path string, and any new wrapper that calls into libc has to ask whether libc calls another wrapped function on its way through.
-2. normalise_stat() in src/sftp_server.c flattens every entry to a plain file or directory. The /dev entries have to reach SFTP as character devices ahead of that flattening, or sftp ls -l /dev reports regular files.
-
-Keep the surface honest: rm, mkdir, chmod, chown and rename against a /dev path refuse with a readable error. There are no symlinks on the Vita and nothing here pretends otherwise.
+The synthetic root is the precedent for paths that are not native devices. Linker wrapping can rewrite calls made inside libc, as the opendir double-translation bug showed; preserve the distinction between POSIX paths, native paths, and synthetic handles. SFTP's normalise_stat() flattens entries to plain files or directories, so /dev types must be handled before flattening. Mutations of /dev refuse honestly, and nothing introduces symlinks.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria

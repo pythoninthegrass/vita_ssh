@@ -110,6 +110,14 @@ static int resolve(const char *path, sh_target_t *t)
         errno = ENOENT;
         return -1;
     }
+    if (t->kind == SH_TARGET_SCRATCH) {
+        /* /tmp is the shell's RAM store; the SFTP bridge is its own task. It
+         * is listed in the root so the client sees the name exists, so the
+         * honest answer is EACCES ("Permission denied"), not ENOENT and not
+         * an unsupported status, which invites a retry by another route. */
+        errno = EACCES;
+        return -1;
+    }
     return 0;
 }
 
@@ -188,8 +196,11 @@ static int stat_common(const char *path, struct stat *st, int follow)
         return 0;
     }
     rc = follow ? __real_stat(t.sce, st) : __real_lstat(t.sce, st);
-    if (rc != 0 && t.kind == SH_TARGET_DEVICE && sh_device_present(t.dev)) {
-        /* sceIo cannot stat a bare "ux0:", but the device is a directory. */
+    if (rc != 0 && t.kind == SH_TARGET_DEVICE && sh_device_present(t.dev) &&
+        strchr(t.sce, '/') == NULL) {
+        /* sceIo cannot stat a bare "ux0:", but the device is a directory. Anything
+         * below a colon, the scratch directory included, stats for real: answering
+         * here would report a directory that is not there. */
         synth_dir_stat(st, t.dev->writable);
         return 0;
     }
@@ -402,6 +413,14 @@ struct dirent *__wrap_readdir(DIR *dir)
                  dev->posix + 1);
         return &slot->ent;
     }
+    /* One entry after the devices: the scratch directory, which `ls /` in the shell
+     * shows too, so a client and a person see the same root. */
+    if (slot->next++ == count) {
+        memset(&slot->ent, 0, sizeof(slot->ent));
+        snprintf(slot->ent.d_name, sizeof(slot->ent.d_name), "%s",
+                 sh_tmp()->posix + 1);
+        return &slot->ent;
+    }
     return NULL;
 }
 
@@ -535,26 +554,6 @@ int __wrap_utimes(const char *path, const struct timeval tv[2])
         return -1;
     }
     return __real_utimes(t.sce, tv);
-}
-
-/* Canonicalization is purely lexical: the Vita has no symlinks to follow, and
- * clients realpath a name they are about to create. */
-char *__wrap_realpath(const char *path, char *resolved)
-{
-    sh_target_t t;
-
-    if (active == NULL) {
-        errno = ENOSYS;
-        return NULL;
-    }
-    if (resolve(path, &t) != 0) {
-        return NULL;
-    }
-    if (resolved != NULL) {
-        snprintf(resolved, SH_POSIX_PATH_MAX, "%s", t.posix);
-        return resolved;
-    }
-    return strdup(t.posix);
 }
 
 /* The stock handlers write each reply with ssh_channel_write. On a session that
@@ -892,6 +891,59 @@ static int handle_size_fsetstat(sh_sftp_t *s, const uint8_t *packet, size_t len)
     return 1;
 }
 
+/* Canonicalization is purely lexical: the Vita has no symlinks to follow, and
+ * clients realpath a name they are about to create, so existence is not checked,
+ * as in OpenSSH's sftp-server, which canonicalizes without verifying.
+ *
+ * The stock handler is not usable for a refusal: it replies a status and then
+ * returns SSH_ERROR, and libssh reads a handler returning SSH_ERROR as a broken
+ * session -- it sends channel EOF and closes the channel. So one path it refuses
+ * (the scratch directory, /etc, anything the resolver refuses) took the whole
+ * session down with it. Answered here, a refusal is only a status. libssh calls
+ * realpath() nowhere else, so __wrap_realpath went with this handler. */
+static int handle_realpath(sh_sftp_t *s, const uint8_t *packet, size_t len)
+{
+    struct sftp_client_message_struct msg;
+    char path[SH_POSIX_PATH_MAX];
+    sh_target_t t;
+    reader_t r = { packet + 5, len - 5 };
+    uint32_t raw_id;
+    int err;
+
+    if (len < 9 || packet[4] != SSH_FXP_REALPATH) {
+        return 0;
+    }
+    /* The id stays in wire order: libssh's reply writers add it to the buffer
+     * without converting, as handle_rename() already relies on. */
+    memcpy(&raw_id, r.p, sizeof(raw_id));
+    r.p += sizeof(raw_id);
+    r.left -= sizeof(raw_id);
+    if (read_string(&r, path, sizeof(path)) != 0) {
+        reply_status(s, raw_id, SSH_FX_BAD_MESSAGE, "malformed realpath request");
+        return 1;
+    }
+    /* The stock handler turned an empty name into the cwd; keep that, since the
+     * resolver treats "." the same way. */
+    if (path[0] == '\0') {
+        snprintf(path, sizeof(path), ".");
+    }
+    if (resolve(path, &t) != 0) {
+        err = errno;
+        reply_status(s, raw_id,
+                     (err == EACCES || err == EPERM) ? SSH_FX_PERMISSION_DENIED :
+                                                       SSH_FX_NO_SUCH_FILE,
+                     strerror(err));
+        return 1;
+    }
+    memset(&msg, 0, sizeof(msg));
+    msg.sftp = s->sftp;
+    msg.id = raw_id;
+    if (sftp_reply_name(&msg, t.posix, NULL) < 0) {
+        sh_console_log("sftp: realpath %s: cannot queue the name reply", path);
+    }
+    return 1;
+}
+
 static int feed_packet(sh_sftp_t *s, const sh_fsctx_t *fs, void *packet,
                        uint32_t len)
 {
@@ -911,7 +963,8 @@ static int feed_packet(sh_sftp_t *s, const sh_fsctx_t *fs, void *packet,
     active_fs = fs;
     if (handle_rename(s, fs, packet, len) ||
         handle_perm_setstat(s, packet, len) ||
-        handle_size_fsetstat(s, packet, len)) {
+        handle_size_fsetstat(s, packet, len) ||
+        handle_realpath(s, packet, len)) {
         active = NULL;
         active_fs = NULL;
         return 0;

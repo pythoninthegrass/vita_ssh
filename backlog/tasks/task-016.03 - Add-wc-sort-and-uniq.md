@@ -4,7 +4,7 @@ title: 'Add wc, sort and uniq'
 status: Done
 assignee: []
 created_date: '2026-11-17 03:29'
-updated_date: '2026-11-17 09:30'
+updated_date: '2026-11-22T00:14:00Z'
 labels:
   - shell
   - coreutils
@@ -41,17 +41,17 @@ uniq collapses only adjacent duplicates -- say so in the usage string rather tha
 - [x] #8 help shows a one-line usage for each that names the subset it implements.
 <!-- AC:END -->
 
-## Implementation Notes
-
-<!-- SECTION:NOTES:BEGIN -->
-Scratch space: when TASK-019.01 lands, sort's accumulation spool resolves through the path layer to /tmp (the ur0: RAM disk) rather than a hand-picked directory, and the memory bound reported in the error should name the same limit the tool actually enforces.
-<!-- SECTION:NOTES:END -->
-
 ## Definition of Done
 <!-- DOD:BEGIN -->
 - [x] #1 task build produces both VPKs
 - [x] #2 Verified on a device over a real ssh session
 <!-- DOD:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Scratch space: sort currently uses bounded in-memory accumulation, not a /tmp spool. TASK-019.01 tracks a separate bounded, volatile filesystem. Moving sort to it is not committed; preserve sort's own limit and readable failure.
+<!-- SECTION:NOTES:END -->
 
 ## Device run
 
@@ -70,4 +70,3 @@ Size ceiling: the server text was 2295052 at the agent's tip and is 2295544 now;
 About the implementing run, for the record: a Python splice corrupted scripts/test_sh_textops.c and the agent rebuilt the roughly 490-line tail from the head, and said so. A mutation check by the reviewer (reversing the byte comparison in byte_cmp) makes the test fail with 113941 failing lines, so the rebuilt test does bite. The agent left a stray import-order edit to scripts/test_vpk_updater.py and a stray empty file named stdout; both were gone before its commits. It disregarded the explicit instruction to avoid multi-line comments: about 54 blocks remain (23 in src/sh_textops.c, 9 in include/sh_textops.h, 14 in scripts/test_sh_textops.c, 8 added to src/sshd_builtins.c).
 
 Transport, not attributed to any command here: across all device runs the Vita shows connection resets and hung sessions at roughly 1 percent of calls for any command including cat, and /ux0/data/vitasshd/sshd.log records poll-loop stalls of 3 to 40 s, with `transport closed while output waited for room` during outputs of several hundred KB. Two reviewer errors are also on record: my first comparison script had a loop-variable bug that corrupted the file names, and I discarded that log.
-

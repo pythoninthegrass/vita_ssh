@@ -21,10 +21,10 @@
  */
 #include "sftp_server.h"
 #include "sh_defer.h"
+#include "sh_fs.h"
 #include "sh_lineq.h"
 #include "sshd.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -134,8 +134,13 @@ struct sh_session {
     /* While set, sh_write() lands here instead of the channel: `command > file`
      * and `command >> file`, opened and closed by sh_execute_line around one
      * command. sh_eprintf ignores this, on purpose: `cmd > file` redirects
-     * stdout, and errors belong on the terminal. */
-    FILE *out_fp;
+     * stdout, and errors belong on the terminal. The fd comes from sh_fs_open,
+     * so it can name a device file or a scratch file, and a failed write is
+     * kept to report when the redirect ends. */
+    int out_fd;
+    char *out_name;  /* the POSIX path, for the failure line */
+    int out_failed;
+    int out_errno;
 
     /* What a command reads as stdin while `command < file` runs; empty otherwise. */
     sh_stdin_t in;
@@ -282,13 +287,25 @@ void sh_write(sh_session_t *s, const char *data, size_t len)
         chan_write(s, data, len);
         return;
     }
-    if (s->out_fp != NULL) {
-        /* Flushed per write, for the same reason sh_log_line flushes: a ^C or a
-         * dropped channel mid-command must not leave the buffered half of the
-         * file on the floor. The volumes here are small (one key line, one
-         * listing), so the cost is nothing. */
-        fwrite(data, 1, len, s->out_fp);
-        fflush(s->out_fp);
+    if (s->out_fd != -1) {
+        /* Written straight through, for the same reason sh_log_line flushes: a
+         * ^C or a dropped channel mid-command must not leave the buffered half
+         * of the file on the floor. A failure is recorded, not printed: the
+         * command is still running, and redirect_end speaks for it once. */
+        size_t put = 0;
+
+        while (put < len) {
+            ssize_t one = sh_fs_write(s->out_fd, data + put, len - put);
+
+            if (one <= 0) {
+                if (!s->out_failed) {
+                    s->out_failed = 1;
+                    s->out_errno = errno ? errno : EIO;
+                }
+                break;
+            }
+            put += (size_t)one;
+        }
         return;
     }
     if (s->capturing) {
@@ -347,41 +364,68 @@ int sh_session_transfer_pending(const sh_session_t *s)
     return s != NULL && s->sftp != NULL && sh_sftp_transfer_pending(s->sftp);
 }
 
-int sh_session_redirect_start(sh_session_t *s, const char *sce_path,
+int sh_session_redirect_start(sh_session_t *s, const sh_target_t *t,
                               int append)
 {
-    FILE *fp;
+    char *name;
+    int fd;
 
-    if (s == NULL || sce_path == NULL || sce_path[0] == '\0') {
+    if (s == NULL || t == NULL || t->posix[0] == '\0') {
         errno = EINVAL;
         return -1;
     }
-    if (s->out_fp != NULL) {
+    if (s->out_fd != -1) {
         errno = EINVAL; /* only one output file per command; the caller undoes */
         return -1;
     }
-    /* "w" truncates, "a" appends, both create: the exact difference between
-     * `>` and `>>`, and the modes the authorized_keys workflow needs. */
-    fp = fopen(sce_path, append ? "a" : "w");
-    if (fp == NULL) {
+    /* TRUNC for `>`, APPEND for `>>`, both create: the exact difference, and
+     * the modes the authorized_keys workflow needs. Through sh_fs so a scratch
+     * target reaches the store instead of an empty sceIo name. */
+    fd = sh_fs_open(t, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC),
+                    0644);
+    if (fd == -1) {
         return -1;
     }
-    s->out_fp = fp;
+    name = strdup(t->posix);
+    if (name == NULL) {
+        int saved = errno;
+
+        sh_fs_close(fd);
+        errno = saved;
+        return -1;
+    }
+    s->out_fd = fd;
+    s->out_name = name;
+    s->out_failed = 0;
+    s->out_errno = 0;
     return 0;
 }
 
-void sh_session_redirect_end(sh_session_t *s)
+int sh_session_redirect_end(sh_session_t *s)
 {
-    if (s == NULL || s->out_fp == NULL) {
-        return;
+    int rc = 0;
+
+    if (s == NULL || s->out_fd == -1) {
+        return 0;
     }
-    /* fflush before fclose checks the error, because fclose alone swallows the
-     * one case that matters: the card filled up mid-command and the last
-     * writes never landed. The caller has already printed its own diagnostics;
-     * there is nothing better to do with the second failure than drop it. */
-    fflush(s->out_fp);
-    fclose(s->out_fp);
-    s->out_fp = NULL;
+    /* The close is the last chance to lose bytes: a full store or card reports
+     * through the write failures recorded above, or through close itself. The
+     * caller has already printed its own diagnostics for the command; this
+     * names the file, in the shell's voice, and asks for a failing status. */
+    if (sh_fs_close(s->out_fd) != 0 && !s->out_failed) {
+        s->out_failed = 1;
+        s->out_errno = errno ? errno : EIO;
+    }
+    s->out_fd = -1;
+    if (s->out_failed) {
+        sh_eprintf(s, "sh: %s: %s\n", s->out_name, strerror(s->out_errno));
+        rc = -1;
+    }
+    free(s->out_name);
+    s->out_name = NULL;
+    s->out_failed = 0;
+    s->out_errno = 0;
+    return rc;
 }
 
 void sh_session_capture_start(sh_session_t *s)
@@ -898,56 +942,54 @@ static void complete_word_at_end(sh_session_t *s)
 
     {
         sh_fsctx_t fs;
-        char sce[SH_SCE_PATH_MAX];
-        DIR *dir;
-        struct dirent *ent;
+        sh_target_t t;
+        sh_fs_dir_t dir;
+        char name[NAME_MAX + 1];
         char **names;
-        int n = 0, cap = 128, i;
+        int n = 0, cap = 128, i, rc;
         const char *only = NULL;
 
         sh_session_get_fsctx(s, &fs);
-        if (dir_text == NULL) {
-            if (sh_path_sce(&fs, NULL, sce, sizeof(sce)) != 0) {
-                return;
-            }
-        } else if (sh_path_sce(&fs, dir_text, sce, sizeof(sce)) != 0) {
+        if (sh_path_resolve(&fs, dir_text, &t) != 0) {
+            return;
+        }
+        /* The synthetic root and the pseudo names have no directory stream. */
+        if (t.kind == SH_TARGET_ROOT || t.kind == SH_TARGET_PSEUDO ||
+            t.kind == SH_TARGET_PSEUDO_DIR) {
             return;
         }
         names = malloc((size_t)cap * sizeof(*names));
         if (names == NULL) {
             return;
         }
-        dir = opendir(sce);
-        if (dir == NULL) {
+        if (sh_fs_opendir(&t, &dir) != 0) {
             free(names);
             return;
         }
-        while ((ent = readdir(dir)) != NULL && n < cap) {
-            if (plen == 0 ? ent->d_name[0] == '.'
-                          : strncmp(ent->d_name, prefix, plen) != 0) {
+        while ((rc = sh_fs_readdir(&dir, name, sizeof(name))) == 1 && n < cap) {
+            if (plen == 0 ? name[0] == '.' : strncmp(name, prefix, plen) != 0) {
                 continue;
             }
-            names[n] = strdup(ent->d_name);
+            names[n] = strdup(name);
             if (names[n] == NULL) {
                 break;
             }
             only = names[n];
             n++;
         }
-        closedir(dir);
+        sh_fs_closedir(&dir);
 
         if (n == 1) {
             char *tail = strdup(only + plen);
+            sh_target_t probe;
             struct stat st;
-            char probe[SH_SCE_PATH_MAX];
             int is_dir = 0;
 
             /* Is it a directory? Ask the filesystem, so the completion can add
              * the slash and save the next keystroke. */
-            if (sh_join(probe, sizeof(probe), sce, only) == 0) {
-                if (stat(probe, &st) == 0 && S_ISDIR(st.st_mode)) {
-                    is_dir = 1;
-                }
+            if (sh_fs_child(&probe, &t, only) == 0 &&
+                sh_fs_stat(&probe, &st) == 0 && S_ISDIR(st.st_mode)) {
+                is_dir = 1;
             }
             if (tail != NULL) {
                 insert_completion(s, tail, is_dir);
@@ -1680,6 +1722,7 @@ sh_session_t *sh_session_new(ssh_session ssh, const char *peer)
     }
     s->ssh = ssh;
     s->id = next_id++;
+    s->out_fd = -1; /* calloc zeroes, and 0 would read as an open libc fd */
     s->hist_pos = SSHD_HISTORY;
     s->cols = 80;
     s->rows = 24;
@@ -1722,6 +1765,9 @@ sh_session_t *sh_session_new(ssh_session ssh, const char *peer)
         set_env(s, "USER", sh_session_user(s));
         set_env(s, "LOGNAME", sh_session_user(s));
         set_env(s, "TERM", "dumb"); /* until the client names a terminal */
+        /* The scratch directory, named by the path layer so nothing here has to know
+         * where it lives. sh_env_is_readonly() already refuses to change it. */
+        set_env(s, "TMPDIR", sh_tmp()->posix);
     }
     s->aliases = sh_alias_new();
     if (s->aliases != NULL) {
@@ -1746,6 +1792,12 @@ void sh_session_free(sh_session_t *s)
         return;
     }
     sh_sftp_free(s->sftp);
+    if (s->out_fd != -1) {
+        sh_fs_close(s->out_fd);
+        s->out_fd = -1;
+    }
+    free(s->out_name);
+    s->out_name = NULL;
     sh_stdin_free(&s->in);
     sh_stdin_free(&s->cap);
     sh_alias_free(s->aliases);

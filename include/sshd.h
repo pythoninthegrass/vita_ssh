@@ -91,9 +91,11 @@ void sh_write(sh_session_t *s, const char *data, size_t len);
  * with errno set for the caller to report. Every path that calls _start calls
  * _end, which flushes and closes. sh_eprintf keeps going to the terminal:
  * `cmd > file` redirects stdout, and errors belong where the user is. */
-int sh_session_redirect_start(sh_session_t *s, const char *sce_path,
+int sh_session_redirect_start(sh_session_t *s, const sh_target_t *t,
                               int append);
-void sh_session_redirect_end(sh_session_t *s);
+/* Closes the redirect; prints "sh: <path>: <reason>" and returns -1 if a
+ * write or the close failed, 0 otherwise (including with no redirect open). */
+int sh_session_redirect_end(sh_session_t *s);
 
 /* The largest source `command < file` will take as stdin, and the most one pipeline
  * segment can hand the next. */

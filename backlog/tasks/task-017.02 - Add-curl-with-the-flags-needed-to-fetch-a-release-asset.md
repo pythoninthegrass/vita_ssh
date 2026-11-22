@@ -4,7 +4,7 @@ title: Add curl with the flags needed to fetch a release asset
 status: Done
 assignee: []
 created_date: '2026-11-17 03:29'
-updated_date: '2026-11-19T00:38:00Z'
+updated_date: '2026-11-22T00:14:00Z'
 labels:
   - shell
   - network
@@ -91,7 +91,7 @@ Security and platform points that are not optional:
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
-Partial downloads: when TASK-019.01 lands, curl's partial/temporary file resolves through the path layer to /tmp (the ur0: RAM disk) rather than sitting next to the final file, and the size cap has to account for the tmp bound measured in that task.
+Partial downloads: keep NAME.part beside the destination so the final rename stays on the same filesystem. TASK-019.01 does not move download staging to /tmp. A user can explicitly target /tmp once it is supported, subject to both its quota and curl's transfer limit.
 
 From TASK-017.01 device probe (work Vita): libcurl has no default CA path, so CURLOPT_CAINFO must always be set or every HTTPS request fails with verify error 20. Use vs0:data/external/cert/CA_LIST.cer (verified, HTTP 200) with ux0:data/cacert.pem as the fallback. getaddrinfo works as is. Link set and details are in AGENTS.md under 'libcurl portlib'.
 

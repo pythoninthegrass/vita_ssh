@@ -15,7 +15,8 @@
 # completion, `!n`/`!!` and the Ctrl keys arrive as if typed; it then grades
 # the transcripts. The sftp half drives the stock sftp and scp clients in batch
 # mode and grades exit statuses and file contents. Scratch on the Vita:
-# /ux0/data/smoke-$$ and /ux0/data/smoke-sftp-$$, removed at the end. Scratch
+# /ux0/data/smoke-$$ and /ux0/data/smoke-sftp-$$, and /tmp for the checks that
+# belong to the RAM-backed scratch directory; all removed at the end. Scratch
 # locally: a mktemp dir, printed with the pty transcripts.
 #
 # Run it from a real terminal on the LAN: the authoring agent's sandbox
@@ -316,6 +317,49 @@ run_exec() {
   OUT=$($V 'V1=1 V2=2 V3=3 V4=4 V5=5 V6=6 V7=7 V8=8 V9=9 V10=1 V11=1 V12=1 V13=1 V14=1 V15=1 V16=1 V17=1 V18=1 V19=1 V20=1 V21=1 V22=1 V23=1 V24=1 V25=1 V26=1 V27=1 V28=1 V29=1 V30=1 ; echo alive' 2>&1 | grep -v 'closed by remote host' | tail -n 1); check "var: a full table is refused and the session keeps working" alive "$OUT"
   OUT=$($V "T20ISO=mine" 2>/dev/null; $V 'printenv T20ISO' 2>/dev/null);     check "var: a variable does not reach another session" "" "$OUT"
 
+  # --- TASK-019.01: /tmp, the RAM-backed scratch directory -------------------
+  # Every check here names /tmp and nothing else: /tmp is an ordinary path to the
+  # builtins, so a check that had to spell its device would be testing a special case.
+  OUT=$($V "echo tmp-marker > /tmp/$T.txt ; cat /tmp/$T.txt" 2>/dev/null);   check "tmp: > writes and cat reads back" "tmp-marker" "$OUT"
+  OUT=$($V "echo via-var > \$TMPDIR/$T-var.txt ; cat \$TMPDIR/$T-var.txt ; rm \$TMPDIR/$T-var.txt" 2>/dev/null); check "tmp: \$TMPDIR is a usable path" "via-var" "$OUT"
+  OUT=$($V "printenv TMPDIR" 2>/dev/null);                                    check "tmp: TMPDIR names it" "/tmp" "$OUT"
+  OUT=$($V "touch /tmp/$T-touch.txt ; head -c 4 /tmp/$T.txt" 2>/dev/null);    check "tmp: touch and head work there" "tmp-" "$OUT"
+  OUT=$($V "cp /tmp/$T.txt /tmp/$T-copy.txt ; mv /tmp/$T-copy.txt /tmp/$T-moved.txt ; cat /tmp/$T-moved.txt" 2>/dev/null); check "tmp: cp and mv work there" "tmp-marker" "$OUT"
+  OUT=$($V "ls /tmp | grep -c $T-moved.txt" 2>/dev/null);                     check "tmp: ls shows the file" 1 "$OUT"
+  OUT=$($V "rm /tmp/$T-moved.txt ; ls /tmp | grep -c $T-moved.txt" 2>/dev/null); check "tmp: rm removes it" 0 "$OUT"
+  OUT=$($V "stat /tmp/$T.txt | head -n 1" 2>/dev/null);   case "$OUT" in *"/tmp/$T.txt"*) check "tmp: stat names the path as typed" ok ok ;; *) check "tmp: stat names the path as typed: got \"$OUT\"" ok fail ;; esac
+  OUT=$($V "mkdir -p /tmp/$T/deep ; echo deep > /tmp/$T/deep/f.txt ; cat /tmp/$T/deep/f.txt" 2>/dev/null); check "tmp: mkdir -p makes the levels under it" deep "$OUT"
+  # `..` inside the scratch directory stays inside it, so a relative walk cannot reach
+  # the store's own root, let alone another device. The /ur0 grep is the negative
+  # half of the point: nothing a /tmp write touches lands on persistent storage.
+  OUT=$($V "echo same > /tmp/$T/../$T/stay.txt ; cat /tmp/$T/stay.txt ; ls /ur0 | grep -c stay.txt" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'); check "tmp: .. stays inside the scratch directory" "same 0" "$OUT"
+  OUT=$($V "cd /tmp && pwd" 2>/dev/null);                                     check "tmp: cd /tmp" "/tmp" "$OUT"
+  OUT=$($V "cd /tmp && cd .. && pwd" 2>/dev/null);                             check "tmp: cd .. from it lands on /" "/" "$OUT"
+  OUT=$($V "ls /tmp/../ux0/data/home | grep -c Documents" 2>/dev/null);       check "tmp: .. above it reaches /, then naming a device works" 1 "$OUT"
+  OUT=$($V "ls / | grep -c '^/tmp'" 2>/dev/null);                             check "tmp: ls / lists it with the devices" 1 "$OUT"
+  OUT=$($V "devices | grep -c '/tmp .*RAM store'" 2>/dev/null);              check "tmp: devices says it is RAM-backed" 1 "$OUT"
+  OUT=$($V "df /tmp" 2>/dev/null | tail -n 1);     case "$OUT" in *"/tmp"*"RAM store"*) check "tmp: df gives it a row with its data quota" ok ok ;; *) check "tmp: df gives it a row: got \"$OUT\"" ok fail ;; esac
+  OUT=$($V "help devices" 2>/dev/null);     case "$OUT" in *"/tmp"*) check "tmp: help devices says what it is" ok ok ;; *) check "tmp: help devices says what it is: got \"$OUT\"" ok fail ;; esac
+  # The entry quota (128 names including the root, so at most 127 files and
+  # directories) is exhausted with batches of 60 names, which stays under the
+  # 64-argument cap of one touch. The batch that crosses the bound must fail
+  # with ENOSPC naming a file, and freeing one name must make room again:
+  # bounded, reported and recoverable, which is AC4 on the device.
+  ENAMES=$(for i in $(seq 1 60); do printf '/tmp/%s-e%d ' "$T" "$i"; done)
+  $V "touch $ENAMES" >/dev/null 2>&1
+  $V "touch $(for i in $(seq 61 120); do printf '/tmp/%s-e%d ' "$T" "$i"; done)" >/dev/null 2>&1
+  ERR=$($V "touch $(for i in $(seq 121 180); do printf '/tmp/%s-e%d ' "$T" "$i"; done)" 2>&1 | grep -v 'closed by remote host'); case "$ERR" in *"No space left on device"*) check "tmp: a full entry table reports ENOSPC" ok ok ;; *) check "tmp: a full entry table reports ENOSPC: got \"$ERR\"" ok fail ;; esac
+  OUT=$($V "rm /tmp/$T-e1 ; echo back > /tmp/$T-recovered.txt ; cat /tmp/$T-recovered.txt" 2>/dev/null); check "tmp: freeing a name makes room again" "back" "$OUT"
+  $V "rm /tmp/$T-recovered.txt" >/dev/null 2>&1
+  for NAMES in "$ENAMES" "$(for i in $(seq 61 120); do printf '/tmp/%s-e%d ' "$T" "$i"; done)" "$(for i in $(seq 121 180); do printf '/tmp/%s-e%d ' "$T" "$i"; done)"; do
+    $V "rm $NAMES" >/dev/null 2>&1
+  done
+  $V "rm -r /tmp" >/dev/null 2>&1; RC=$?;                                     check "tmp: rm -r of it is refused" 1 "$RC"
+  OUT=$($V "echo x > /tmp" 2>&1 | grep -v 'closed by remote host');           case "$OUT" in *"/tmp"*) check "tmp: > onto it is refused, naming /tmp" ok ok ;; *) check "tmp: > onto it is refused, naming /tmp: got \"$OUT\"" ok fail ;; esac
+  OUT=$($V "echo x > /tmp/no-such-dir/y.txt" 2>&1 | grep -v 'closed by remote host'); case "$OUT" in *"/tmp/no-such-dir/y.txt"*) check "tmp: a missing directory below it is honest" ok ok ;; *) check "tmp: a missing directory below it is honest: got \"$OUT\"" ok fail ;; esac
+  $V "rm /tmp/$T.txt /tmp/$T-touch.txt ; rm -r /tmp/$T" >/dev/null 2>&1
+  OUT=$($V "ls /tmp" 2>/dev/null | tr -d '[:space:]');                        check "tmp: the checks left nothing behind" "" "$OUT"
+
   # --- TASK-001.08: what `vpk install` accepts -----------------------------
   # Small generated packages (scripts/make_vpk_fixture.py) that are never installed: each is refused
   # before the system installer is called. Installing a real third-party title and replacing an
@@ -384,8 +428,12 @@ run_pty() {
     exec 4> "$D/b.in"
     sleep 2
 
-    # AC8: tab completion fills a word (single match adds the slash)
-    printf 'cat sshd.\t\r' >&3; sleep 1
+    # AC8: tab completion fills a word (single match adds the slash). The file is
+    # made here, so the check completes on something it knows is the only match
+    # rather than on whatever a previous session happened to leave in home.
+    printf 'echo x > smoke-tab.txt\r' >&3; sleep 1
+    printf 'cat smoke-tab.\t\r' >&3; sleep 1
+    printf 'rm smoke-tab.txt\r' >&3; sleep 1
 
     # AC3: per-session cwd isolation -- A moves; B must not
     printf 'cd /ux0\r' >&3; sleep 1
@@ -444,7 +492,7 @@ run_pty() {
 
     # --- grade the transcripts -------------------------------------------
     # The echo alone proves nothing: the server must also have run the completed name, not the typed prefix.
-    grep -q "cat sshd.log" "$D/a.out" && ! grep -q "cat: sshd\.:" "$D/a.out" && check "tab completion filled sshd.log" ok ok || check "tab completion filled sshd.log" ok fail
+    grep -q "cat smoke-tab.txt" "$D/a.out" && ! grep -q "cat: smoke-tab\.:" "$D/a.out" && check "tab completion filled the name" ok ok || check "tab completion filled the name" ok fail
     grep -q "^/ux0" "$D/b.out" && check "session B kept its own cwd (isolation)" ok ok || check "session B kept its own cwd (isolation)" ok fail
     [ "$(grep -c 'smoke-hist-42' "$D/a.out")" -ge 2 ] && check "!! re-ran the command" ok ok || check "!! re-ran the command" ok fail
     grep -q "after-cu" "$D/a.out" && ! grep -q "^GARBAGE" "$D/a.out" && check "Ctrl-U wiped the line" ok ok || check "Ctrl-U wiped the line" ok fail
@@ -475,6 +523,10 @@ run_sftp() {
     # only covers the TCP connect.
     local SSHO="-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
     local REMOTE=/ux0/data/smoke-sftp-$$ LOCAL OUT RC BAD LNK LINES LEFT BGPID OTHER d
+    # The names the scratch-directory checks write in /tmp; the RAM store is cleared
+    # by a reboot or an app exit, but the checks remove what they make and then
+    # count what is left.
+    local T="smoke-$$"
     PASS=0; FAIL=0; SKIP=0
     LOCAL=$(mktemp -d)
     trap 'rm -rf "$LOCAL"' EXIT
@@ -494,6 +546,8 @@ run_sftp() {
     }
     # Prints sftp's stdout, returns its status; stderr goes to $ERRF.
     sftp_run() { printf '%s\n' "$1" | sftp -q $SSHO -P "$PORT" -b - "$HOST" 2>"$ERRF"; }
+    # Same, with both streams together, for checks that grade the error text itself.
+    sftp_both() { printf '%s\n' "$1" | sftp -q $SSHO -P "$PORT" -b - "$HOST" 2>&1; }
     # ok when two local files are byte-identical.
     same() { cmp -s "$1" "$2" && echo ok || echo differ; }
     # 1 when the previous command failed, else 0, for checks that want a refusal.
@@ -749,6 +803,48 @@ mkdir $REMOTE/d2" >/dev/null
     else
       skip "scripts/sftp_probe.py" "uv is not installed"
     fi
+
+    # --- TASK-019.01: the scratch directory over sftp ---------------------------
+    # The RAM store is shell-only until TASK-019.03 bridges SFTP, so the honest
+    # answer here is Permission denied on every /tmp name (the name exists -- it
+    # is listed under / -- but the bridge does not). A silent success or a plain
+    # "no such file" would both be lies.
+    OUT=$(sftp_run "ls -1 /"); RC=$?
+    check "sftp ls / terminates (-> 0)" 0 "$RC"
+    case "$OUT" in *tmp*) check "sftp ls / lists the scratch directory" ok ok ;; *) check "sftp ls / lists the scratch directory" ok fail ;; esac
+    # The client prints its error text on stderr, which sftp_run sends to $ERRF, so
+    # these are graded on both streams: a refusal graded on stdout alone is silence.
+    # Batch mode also exits nonzero on a failed request, which is what makes a
+    # refusal that only *looks* honest (status OK, no message) fail here.
+    refused_sftp() { # <label> <command>: ok when the reply names Permission denied and exits nonzero
+      local label=$1 cmd=$2 out rc
+      out=$(sftp_both "$cmd"); rc=$?
+      printf '      %s -> %s\n' "$cmd" "$(printf '%s\n' "$out" | grep -v '^sftp> ' | grep -v '^Connection ' | tr '\n' ' ' | sed 's/ *$//')"
+      case "$out" in
+        *"Permission denied"*) check "$label" ok "$([ "$rc" -ne 0 ] && echo ok || echo 'Permission denied with exit 0')" ;;
+        *) check "$label" ok "exit $rc and no Permission denied: [$(printf '%s' "$out" | tr '\n' ' ')]" ;;
+      esac
+    }
+    refused_sftp "sftp cd /tmp is refused honestly" "cd /tmp"
+    refused_sftp "sftp put into /tmp is refused" "put $LOCAL/small.txt /tmp/$T.txt"
+    refused_sftp "sftp mkdir in /tmp is refused" "mkdir /tmp/$T-dir"
+    refused_sftp "sftp rm in /tmp is refused" "rm /tmp/$T.txt"
+    # `ls -l` of one name and `get` both go through the client's glob layer, which
+    # prints its own wording ("not found") for any failed stat, so what is gradeable
+    # there is that the name could not be reached at all. cd, put, mkdir and rm
+    # above are the checks that name the status the server sent.
+    OUT=$(sftp_both "ls -l /tmp/$T.txt"); RC=$?
+    printf '      ls -l /tmp/%s.txt -> %s\n' "$T" "$(printf '%s\n' "$OUT" | grep -v '^sftp> ' | grep -v '^Connection ' | tr '\n' ' ' | sed 's/ *$//')"
+    check "sftp ls -l of a /tmp name fails (-> nonzero)" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+
+    # A get of a name the shell really did create, so a plain ENOENT cannot pass for
+    # a refusal, and nothing may land locally.
+    ssh -p "$PORT" $SSHO "$HOST" "echo secret > /tmp/$T-get.txt" >/dev/null 2>&1
+    OUT=$(sftp_both "get /tmp/$T-get.txt $LOCAL/$T-get.back"); RC=$?
+    printf '      get /tmp/%s-get.txt -> %s\n' "$T" "$(printf '%s\n' "$OUT" | grep -v '^sftp> ' | grep -v '^Connection ' | tr '\n' ' ' | sed 's/ *$//')"
+    check "sftp get of an existing /tmp file fails (-> nonzero)" 1 "$([ "$RC" -ne 0 ] && echo 1 || echo 0)"
+    check "the refused get wrote no file" fail "$([ -f "$LOCAL/$T-get.back" ] && echo ok || echo fail)"
+    ssh -p "$PORT" $SSHO "$HOST" "rm /tmp/$T-get.txt" >/dev/null 2>&1
 
     # --- cleanup, then 002.01 AC4: the server is still healthy ----------------
     sftp_run "rm $REMOTE/victim.bin

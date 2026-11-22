@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <sys/stat.h>
+#include <sys/types.h>
+
 #include <psp2/io/stat.h>
 
 #include "sshd_sysinfo.h"
@@ -108,22 +111,30 @@ const sh_pseudo_t *sh_pseudo_lookup(const char *posix)
     return NULL;
 }
 
-int sh_pseudo_dir_exists(const char *posix)
+/* The literal name of the pseudo-file directory posix names, or NULL when it is not
+ * one. The table's own string, so a target can point at it without holding a pointer
+ * into the caller's buffer. */
+static const char *pseudo_dir_name(const char *posix)
 {
     size_t i;
 
     if (posix == NULL) {
-        return 0;
+        return NULL;
     }
     if (!pseudo_built) {
         build_pseudo();
     }
     for (i = 0; i < N_PSEUDO; i++) {
         if (pseudo_files[i].dir != NULL && strcmp(pseudo_files[i].dir, posix) == 0) {
-            return 1;
+            return pseudo_files[i].dir;
         }
     }
-    return 0;
+    return NULL;
+}
+
+int sh_pseudo_dir_exists(const char *posix)
+{
+    return pseudo_dir_name(posix) != NULL;
 }
 
 int sh_pseudo_fd_encode(int slot)
@@ -189,6 +200,39 @@ static const sh_device_t devices[] = {
 
 #define N_DEVICES (sizeof(devices) / sizeof(devices[0]))
 
+/*
+ * The scratch directory: the tree's only writable name that is not a device. It is
+ * RAM the process owns, held by the store in src/sh_tmp_store.c, so it has no device
+ * and no sceIo spelling: every path under it resolves to SH_TARGET_SCRATCH, and the
+ * file operations route through the store. The only facts here are the name a person
+ * types and the note `devices` and `help` print.
+ */
+#define SH_TMP_POSIX "/tmp"
+#define SH_TMP_NAME "tmp"  /* SH_TMP_POSIX without its slash: what normalize() hands out */
+
+static const sh_tmp_t tmp_info = {SH_TMP_POSIX, "RAM store, cleared on reboot or app exit"};
+
+const sh_tmp_t *sh_tmp(void)
+{
+    return &tmp_info;
+}
+
+/* Set by boot once the RAM store is initialized, and cleared again on the way
+ * out. While it is 0 every name under "/tmp" fails ENODEV at resolve time, so
+ * nothing can write into a store that does not exist. One poll loop reads and
+ * writes this; nothing races for it. */
+static int scratch_available;
+
+void sh_tmp_set_available(int available)
+{
+    scratch_available = available ? 1 : 0;
+}
+
+int sh_tmp_available(void)
+{
+    return scratch_available;
+}
+
 /* Depth cap. Anything deeper is either a mistake or an attempt to make the
  * shell spend its stack. */
 #define SH_MAX_DEPTH 64
@@ -240,9 +284,18 @@ int sh_device_present(const sh_device_t *dev)
     return sceIoGetstat(dev->sce, &st) >= 0;
 }
 
+/* True for the scratch directory's own component, which is the one name at the start
+ * of a path that ".." is allowed to cancel. */
+static int is_tmp_component(const char *name)
+{
+    return strcmp(name, SH_TMP_NAME) == 0;
+}
+
 /* Splits raw on '/', drops "." and empties, and applies ".." against the stack. */
-/* A ".." cancels a named component but never one at or below floor_depth (the device). */
-static int normalize(const char *raw, size_t floor_depth, char *buf, size_t buflen,
+/* A ".." cancels the component before it, except one that is the root of a namespace:
+ * a device at the start of the path clamps, the scratch directory's own name cancels
+ * to leave "/", and above "/" a ".." does nothing. */
+static int normalize(const char *raw, char *buf, size_t buflen,
                      const char **comp, size_t *ncomp_out)
 {
     const char *stack[SH_MAX_DEPTH];
@@ -267,9 +320,13 @@ static int normalize(const char *raw, size_t floor_depth, char *buf, size_t bufl
             continue;
         }
         if (len == 2 && raw[start] == '.' && raw[start + 1] == '.') {
-            if (n > floor_depth) {
-                n--;
+            if (n == 0) {
+                continue;
             }
+            if (n == 1 && !is_tmp_component(stack[0])) {
+                continue;
+            }
+            n--;
             continue;
         }
         if (n >= SH_MAX_DEPTH) {
@@ -298,7 +355,8 @@ int sh_path_resolve(const sh_fsctx_t *fs, const char *path, sh_target_t *out)
     char raw[SH_POSIX_PATH_MAX];
     char norm[SH_POSIX_PATH_MAX];
     const char *comp[SH_MAX_DEPTH];
-    size_t n = 0, i, used, anchor;
+    const char *head_sce, *head_posix;
+    size_t n = 0, i, used;
     const sh_device_t *dev;
     int wrote;
 
@@ -309,6 +367,7 @@ int sh_path_resolve(const sh_fsctx_t *fs, const char *path, sh_target_t *out)
     out->kind = SH_TARGET_ROOT;
     out->dev = NULL;
     out->pseudo = NULL;
+    out->root = "/";
     out->sce[0] = '\0';
     out->posix[0] = '\0';
 
@@ -333,17 +392,17 @@ int sh_path_resolve(const sh_fsctx_t *fs, const char *path, sh_target_t *out)
     } else {
         wrote = snprintf(raw, sizeof(raw), "%s/%s", fs->cwd, path);
     }
-    anchor = 1; /* the device at index 0, which no ".." may cancel */
     if (wrote < 0 || (size_t)wrote >= sizeof(raw)) {
         errno = ENAMETOOLONG;
         return -1;
     }
 
-    if (normalize(raw, anchor, norm, sizeof(norm), comp, &n) != 0) {
+    if (normalize(raw, norm, sizeof(norm), comp, &n) != 0) {
         return -1;
     }
     if (n == 0) {
         out->kind = SH_TARGET_ROOT;
+        out->root = "/";
         snprintf(out->posix, sizeof(out->posix), "/");
         return 0;
     }
@@ -368,18 +427,61 @@ int sh_path_resolve(const sh_fsctx_t *fs, const char *path, sh_target_t *out)
         out->pseudo = sh_pseudo_lookup(full);
         if (out->pseudo != NULL) {
             out->kind = SH_TARGET_PSEUDO;
+            out->root = out->pseudo->dir;
             snprintf(out->posix, sizeof(out->posix), "%s", full);
             return 0;
         }
         if (sh_pseudo_dir_exists(full)) {
             out->kind = SH_TARGET_PSEUDO_DIR;
+            out->root = pseudo_dir_name(full);
+            if (out->root == NULL) {
+                out->root = "/";
+            }
             snprintf(out->posix, sizeof(out->posix), "%s", full);
             return 0;
         }
     }
 
+    /* The scratch directory resolves to its own kind: no device, no sceIo spelling.
+     * The components below it are already normalized, so the store path can never
+     * carry a ".." out of the directory it names. */
+    if (is_tmp_component(comp[0])) {
+        if (!scratch_available) {
+            errno = ENODEV; /* the RAM store is not mounted; nothing lands on a device */
+            return -1;
+        }
+        out->kind = SH_TARGET_SCRATCH;
+        out->dev = NULL;
+        out->root = SH_TMP_POSIX;
+        {
+            size_t p = strlen(SH_TMP_POSIX);
+
+            if (p + 1 > sizeof(out->posix)) {
+                errno = ENAMETOOLONG;
+                return -1;
+            }
+            memcpy(out->posix, SH_TMP_POSIX, p + 1);
+            for (i = 1; i < n; i++) {
+                size_t cl = strlen(comp[i]);
+
+                if (p + 1 + cl + 1 > sizeof(out->posix)) {
+                    errno = ENAMETOOLONG;
+                    return -1;
+                }
+                out->posix[p++] = '/';
+                memcpy(out->posix + p, comp[i], cl);
+                p += cl;
+            }
+            out->posix[p] = '\0';
+        }
+        return 0;
+    }
+
     dev = sh_device_by_posix(comp[0], strlen(comp[0]));
-    if (dev == NULL) {
+    if (dev != NULL) {
+        head_sce = dev->sce;
+        head_posix = dev->posix;
+    } else {
         /* Never fall back to a default device: a typo must not put a file
          * somewhere the user did not name. */
         errno = ENOENT;
@@ -387,13 +489,14 @@ int sh_path_resolve(const sh_fsctx_t *fs, const char *path, sh_target_t *out)
     }
     out->dev = dev;
     out->kind = (n == 1) ? SH_TARGET_DEVICE : SH_TARGET_PATH;
+    out->root = head_posix;
 
-    used = strlen(dev->sce);
+    used = strlen(head_sce);
     if (used + 1 > sizeof(out->sce)) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    memcpy(out->sce, dev->sce, used);
+    memcpy(out->sce, head_sce, used);
     for (i = 1; i < n; i++) {
         size_t cl = strlen(comp[i]);
 
@@ -410,9 +513,14 @@ int sh_path_resolve(const sh_fsctx_t *fs, const char *path, sh_target_t *out)
     /* The same components again in POSIX spelling: this is what $PWD keeps,
      * so `cd ux0:../..`-style input can never poison the cwd. */
     {
-        size_t p = 0;
+        size_t p = strlen(head_posix);
 
-        for (i = 0; i < n; i++) {
+        if (p + 1 > sizeof(out->posix)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(out->posix, head_posix, p + 1);
+        for (i = 1; i < n; i++) {
             size_t cl = strlen(comp[i]);
 
             if (p + 1 + cl + 1 > sizeof(out->posix)) {
@@ -441,8 +549,9 @@ int sh_path_sce(const sh_fsctx_t *fs, const char *path, char *out, size_t outlen
         return -1;
     }
     if (t.kind == SH_TARGET_ROOT || t.kind == SH_TARGET_PSEUDO ||
-        t.kind == SH_TARGET_PSEUDO_DIR) {
-        /* None has a sceIo spelling; failing beats passing "" on to libc. */
+        t.kind == SH_TARGET_PSEUDO_DIR || t.kind == SH_TARGET_SCRATCH) {
+        /* None has a sceIo spelling; failing beats passing "" on to libc. A
+         * scratch path's bytes live in RAM, reachable only through the store. */
         errno = ENOTSUP;
         return -1;
     }
@@ -452,6 +561,41 @@ int sh_path_sce(const sh_fsctx_t *fs, const char *path, char *out, size_t outlen
     }
     memcpy(out, t.sce, strlen(t.sce) + 1);
     return 0;
+}
+
+const char *sh_target_root(const sh_target_t *t)
+{
+    if (t == NULL || t->root == NULL) {
+        return "/";
+    }
+    return t->root;
+}
+
+int sh_target_is_root(const sh_target_t *t)
+{
+    if (t == NULL) {
+        return 0;
+    }
+    /* A device root comes back SH_TARGET_DEVICE, "/" is its own kind, and the
+     * scratch directory is exactly "/tmp": those are where namespaces begin. */
+    if (t->kind == SH_TARGET_SCRATCH) {
+        return strcmp(t->posix, SH_TMP_POSIX) == 0;
+    }
+    return t->kind == SH_TARGET_ROOT || t->kind == SH_TARGET_DEVICE;
+}
+
+const char *sh_target_scratch_path(const sh_target_t *t)
+{
+    size_t prefix;
+
+    if (t == NULL || t->kind != SH_TARGET_SCRATCH) {
+        return "";
+    }
+    prefix = strlen(SH_TMP_POSIX);
+    if (strcmp(t->posix, SH_TMP_POSIX) == 0) {
+        return "/";
+    }
+    return t->posix + prefix;
 }
 
 const char *sh_basename(const char *path)

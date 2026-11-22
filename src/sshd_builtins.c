@@ -8,10 +8,10 @@
  * a socket rather than to a terminal widget, which is why nothing in this file
  * may call printf: that is the debug screen, not the user.
  *
- * Everything here is plain POSIX (open/read/stat/opendir/unlink/rename), which
- * works because VitaSDK's newlib maps those onto sceIo* in lib_a-syscalls.o.
- * The only Vita-specific call is the sceIoDevctl one behind df, and every path
- * string handed to libc comes out of sh_path.c.
+ * File operations go through sh_fs.c (which speaks plain POSIX to libc, the RAM
+ * store or the pseudo-file table by target kind), so nothing in this file calls
+ * open/stat/opendir directly; the only Vita-specific call is the sceIoDevctl
+ * one behind df, and every path string reaches libc only through the path layer.
  */
 #include "sshd.h"
 #include "sh_alias.h"
@@ -19,6 +19,8 @@
 #include "sh_du.h"
 #include "sh_exit.h"
 #include "sh_expand.h"
+#include "sh_fs.h"
+#include "sh_tmp_store.h"
 #include "sshd_curl.h"
 #include "sh_grep.h"
 #include "sh_headtail.h"
@@ -67,17 +69,6 @@
  * psp2/io/devctl.h. VitaShell uses the same code for its free-space checks. */
 #define DEVCTL_GET_DEV_INFO 0x3001
 
-/* One pair of path scratch buffers, heap-allocated by the command that starts
- * a walk and shared down the recursion. Sharing is safe because every walk
- * rebuilds the name it needs at the top of each iteration, so nothing is read
- * after a recursive call clobbers it. */
-typedef struct {
-    char a[SH_SCE_PATH_MAX];
-    char b[SH_SCE_PATH_MAX];
-    char pa[SH_POSIX_PATH_MAX];
-    char pb[SH_POSIX_PATH_MAX];
-} sh_walk_t;
-
 /* ------------------------------------------------------------------ */
 /* helpers                                                              */
 /* ------------------------------------------------------------------ */
@@ -112,6 +103,11 @@ static int check_writable(sh_session_t *s, const char *cmd, const char *arg,
         sh_eprintf(s, "%s: %s: Permission denied\n", cmd, arg ? arg : ".");
         return -1;
     }
+    if (t->kind == SH_TARGET_SCRATCH) {
+        /* The RAM store has no read-only spelling; capacity failures come from
+         * the operation itself as ENOSPC, which is the honest message. */
+        return 0;
+    }
     if (t->kind == SH_TARGET_ROOT || t->dev == NULL || !t->dev->writable) {
         sh_eprintf(s, "%s: %s: Read-only file system\n", cmd, arg ? arg : ".");
         return -1;
@@ -121,95 +117,26 @@ static int check_writable(sh_session_t *s, const char *cmd, const char *arg,
 
 static int stat_target(const sh_target_t *t, struct stat *st)
 {
-    if (t->kind == SH_TARGET_ROOT || t->kind == SH_TARGET_PSEUDO_DIR) {
-        memset(st, 0, sizeof(*st));
-        st->st_mode = (mode_t)(S_IFDIR | 0555);
-        return 0;
-    }
-    if (t->kind == SH_TARGET_PSEUDO) {
-        /* A synthetic regular file; no mtime, since the clock says nothing about it. */
-        memset(st, 0, sizeof(*st));
-        st->st_mode = (mode_t)(S_IFREG | t->pseudo->mode);
-        st->st_size = (off_t)t->pseudo->size;
-        return 0;
-    }
-    return stat(t->sce, st);
+    return sh_fs_stat(t, st);
 }
 
-/* Pseudo-file fds: slots over a buffer, since a libc fd cannot name one. */
-#define PSEUDO_SLOTS 8
-
-typedef struct {
-    const sh_pseudo_t *file;
-    size_t off;
-} pseudo_slot_t;
-
-static pseudo_slot_t pseudo_slots[PSEUDO_SLOTS];
-
-static int pseudo_open(const sh_pseudo_t *file)
-{
-    int i;
-
-    for (i = 0; i < PSEUDO_SLOTS; i++) {
-        if (pseudo_slots[i].file == NULL) {
-            pseudo_slots[i].file = file;
-            pseudo_slots[i].off = 0;
-            return sh_pseudo_fd_encode(i);
-        }
-    }
-    errno = EMFILE;
-    return -1;
-}
-
-static int pseudo_close(int fd)
-{
-    int i = sh_pseudo_fd_slot(fd);
-
-    if (i < 0 || i >= PSEUDO_SLOTS) {
-        errno = EBADF;
-        return -1;
-    }
-    pseudo_slots[i].file = NULL;
-    return 0;
-}
-
-static ssize_t pseudo_read(int fd, void *buf, size_t len)
-{
-    pseudo_slot_t *slot;
-    size_t left, n;
-    int i = sh_pseudo_fd_slot(fd);
-
-    if (i < 0 || i >= PSEUDO_SLOTS) {
-        errno = EBADF;
-        return -1;
-    }
-    slot = &pseudo_slots[i];
-    if (slot->file == NULL) {
-        errno = EBADF;
-        return -1;
-    }
-    left = slot->file->size - slot->off;
-    n = (len < left) ? len : left;
-    memcpy(buf, slot->file->contents + slot->off, n);
-    slot->off += n;
-    return (ssize_t)n;
-}
-
-/* open/read/close routed by target kind; a negative fd is a pseudo-file slot. */
+/* Every file operation goes through sh_fs.c: a device target reaches libc, a
+ * scratch target the RAM store, a pseudo-file the table there. An fd from
+ * sh_target_open may be a libc fd or one of sh_fs's negative codes, so only
+ * sh_target_read/close (and sh_fs_*) may touch it. */
 static int sh_target_open(const sh_target_t *t)
 {
-    return (t->kind == SH_TARGET_PSEUDO) ? pseudo_open(t->pseudo)
-                                         : open(t->sce, O_RDONLY);
+    return sh_fs_open(t, O_RDONLY, 0);
 }
 
 static ssize_t sh_target_read(int fd, void *buf, size_t len)
 {
-    return (sh_pseudo_fd_slot(fd) >= 0) ? pseudo_read(fd, buf, len) : read(fd, buf, len);
+    return sh_fs_read(fd, buf, len);
 }
 
 static int sh_target_close(int fd)
 {
-    return (sh_pseudo_fd_slot(fd) >= 0) ? pseudo_close(fd) : close(fd);
+    return sh_fs_close(fd);
 }
 
 static void human_size(char *dst, size_t dstlen, long long bytes)
@@ -373,21 +300,20 @@ static int expand_glob(const sh_fsctx_t *fs, const char *word, char **out,
                        int max)
 {
     char dirpart[SH_POSIX_PATH_MAX];
-    char sce_dir[SH_SCE_PATH_MAX];
+    char name[NAME_MAX + 1];
     const char *base, *pattern, *slash;
-    DIR *dir;
-    struct dirent *ent;
-    int found = 0;
+    sh_target_t parent;
+    sh_fs_dir_t dir;
+    int found = 0, rc;
 
     slash = strrchr(word, '/');
     if (slash == NULL) {
         pattern = word;
         base = fs->cwd;
-        if (sh_path_sce(fs, NULL, sce_dir, sizeof(sce_dir)) != 0) {
+        if (sh_path_resolve(fs, NULL, &parent) != 0) {
             return 0;
         }
     } else {
-        sh_target_t parent;
         size_t dirlen = (size_t)(slash - word);
 
         pattern = slash + 1;
@@ -402,45 +328,39 @@ static int expand_glob(const sh_fsctx_t *fs, const char *word, char **out,
         if (sh_path_resolve(fs, dirpart, &parent) != 0) {
             return 0;
         }
-        /* No directory stream behind either name, so `*` expands to nothing. */
-        if (parent.kind == SH_TARGET_ROOT || parent.kind == SH_TARGET_PSEUDO ||
-            parent.kind == SH_TARGET_PSEUDO_DIR) {
-            return 0;
-        }
         base = dirpart;
-        if (strlen(parent.sce) + 1 > sizeof(sce_dir)) {
-            return 0;
-        }
-        memcpy(sce_dir, parent.sce, strlen(parent.sce) + 1);
     }
-
-    dir = opendir(sce_dir);
-    if (dir == NULL) {
+    /* No directory stream behind the synthetic kinds, so `*` expands to nothing. */
+    if (parent.kind == SH_TARGET_ROOT || parent.kind == SH_TARGET_PSEUDO ||
+        parent.kind == SH_TARGET_PSEUDO_DIR) {
         return 0;
     }
-    while ((ent = readdir(dir)) != NULL && found < max) {
+    if (sh_fs_opendir(&parent, &dir) != 0) {
+        return 0;
+    }
+    while (found < max && (rc = sh_fs_readdir(&dir, name, sizeof(name))) == 1) {
         char *candidate = malloc(SH_POSIX_PATH_MAX);
 
         if (candidate == NULL) {
             break;
         }
-        if (ent->d_name[0] == '.' && pattern[0] != '.') {
+        if (name[0] == '.' && pattern[0] != '.') {
             free(candidate);
             continue;
         }
-        if (!match_pattern(pattern, ent->d_name)) {
+        if (!match_pattern(pattern, name)) {
             free(candidate);
             continue;
         }
         /* The result is a path the user sees and may edit, so it is built in
          * POSIX space, not as a syscall argument. */
-        if (sh_join(candidate, SH_POSIX_PATH_MAX, base, ent->d_name) != 0) {
+        if (sh_join(candidate, SH_POSIX_PATH_MAX, base, name) != 0) {
             free(candidate);
             continue;
         }
         out[found++] = candidate;
     }
-    closedir(dir);
+    sh_fs_closedir(&dir);
     return found;
 }
 
@@ -634,24 +554,20 @@ static int cmd_cd(sh_session_t *s, int argc, char **argv)
 /* ls                                                                   */
 /* ------------------------------------------------------------------ */
 
-/* One ls -l line; sce_path is NULL for a pseudo-file, which carries its own mode. */
-static void print_long(sh_session_t *s, const char *sce_path,
-                       const char *display, const sh_device_t *dev,
-                       const sh_pseudo_t *pseudo)
+/* One ls -l line; stat goes through sh_fs, so a scratch child prints with its
+ * store time and size exactly like a device one. */
+static void print_long(sh_session_t *s, const sh_target_t *t,
+                       const char *display)
 {
     struct stat st;
     char perms[11], when[32], size[16];
     mode_t mode;
 
-    if (pseudo != NULL) {
-        memset(&st, 0, sizeof(st));
-        st.st_mode = (mode_t)(S_IFREG | pseudo->mode);
-        st.st_size = (off_t)pseudo->size;
-    } else if (stat(sce_path, &st) != 0) {
+    if (stat_target(t, &st) != 0) {
         sh_printf(s, "?  %s\n", display);
         return;
     }
-    mode = (pseudo != NULL) ? st.st_mode : synth_mode(&st, dev);
+    mode = (t->kind == SH_TARGET_PSEUDO) ? st.st_mode : synth_mode(&st, t->dev);
     format_time(when, sizeof(when), st.st_mtime, "%b %e %H:%M");
     human_size(size, sizeof(size), (long long)st.st_size);
     sh_printf(s, "%s %6s %s  %s%s\n",
@@ -670,42 +586,47 @@ static int list_one(sh_session_t *s, const char *cmd, const sh_target_t *t,
 {
     char (*names)[NAME_MAX + 1];
     int n = 0, i, col = 0, width = 0, cols = sh_session_cols(s), rc = 0;
-    DIR *dir;
-    struct dirent *ent;
+    sh_fs_dir_t dir;
+    char name[NAME_MAX + 1];
+    int dr;
 
     names = malloc((size_t)MAX_LIST * (NAME_MAX + 1));
     if (names == NULL) {
         sh_eprintf(s, "%s: out of memory\n", cmd);
         return 1;
     }
-    dir = opendir(t->sce);
-    if (dir == NULL) {
+    if (sh_fs_opendir(t, &dir) != 0) {
         free(names);
         sh_eprintf(s, "%s: %s: %s\n", cmd, t->posix, strerror(errno));
         return 1;
     }
-    while ((ent = readdir(dir)) != NULL && n < MAX_LIST) {
-        if (!show_hidden && ent->d_name[0] == '.') {
+    while (n < MAX_LIST && (dr = sh_fs_readdir(&dir, name, sizeof(name))) == 1) {
+        if (!show_hidden && name[0] == '.') {
             continue;
         }
-        snprintf(names[n], NAME_MAX + 1, "%s", ent->d_name);
-        if ((int)strlen(ent->d_name) > width) {
-            width = (int)strlen(ent->d_name);
+        snprintf(names[n], NAME_MAX + 1, "%s", name);
+        if ((int)strlen(name) > width) {
+            width = (int)strlen(name);
         }
         n++;
     }
-    closedir(dir);
+    sh_fs_closedir(&dir);
+    if (dr < 0) {
+        sh_eprintf(s, "%s: %s: %s\n", cmd, t->posix, strerror(errno));
+        free(names);
+        return 1;
+    }
     qsort(names, (size_t)n, NAME_MAX + 1, compare_names);
 
     if (long_format || n == 0) {
         for (i = 0; i < n; i++) {
-            char sce[SH_SCE_PATH_MAX];
+            sh_target_t child;
 
-            if (sh_join(sce, sizeof(sce), t->sce, names[i]) != 0) {
+            if (sh_fs_child(&child, t, names[i]) != 0) {
                 rc = 1;
                 continue;
             }
-            print_long(s, sce, names[i], t->dev, NULL);
+            print_long(s, &child, names[i]);
         }
         free(names);
         return rc;
@@ -742,6 +663,9 @@ static int list_root(sh_session_t *s)
         sh_printf(s, "%-8s  %s\n", devices[i].posix,
                   devices[i].writable ? "" : "read-only");
     }
+    /* The scratch directory is RAM the server owns, named here because
+     * `ls /` is where a person looks for what the tree has. */
+    sh_printf(s, "%-8s  %s\n", sh_tmp()->posix, "");
     return 0;
 }
 
@@ -762,18 +686,20 @@ static int list_pseudo_dir(sh_session_t *s, const char *dir, int long_format)
     if (long_format) {
         for (got = 0; got < count; got++) {
             char full[SH_POSIX_PATH_MAX];
-            const sh_pseudo_t *file;
+            sh_target_t file;
 
+            memset(&file, 0, sizeof(file));
             if (sh_join(full, sizeof(full), dir, names[got]) != 0) {
                 rc = 1;
                 continue;
             }
-            file = sh_pseudo_lookup(full);
-            if (file == NULL) {
+            file.pseudo = sh_pseudo_lookup(full);
+            if (file.pseudo == NULL) {
                 rc = 1;
                 continue;
             }
-            print_long(s, NULL, names[got], NULL, file);
+            file.kind = SH_TARGET_PSEUDO;
+            print_long(s, &file, names[got]);
         }
         return rc;
     }
@@ -801,7 +727,7 @@ static int list_any(sh_session_t *s, const char *cmd, const sh_target_t *t,
     if (t->kind == SH_TARGET_PSEUDO_DIR) {
         return list_pseudo_dir(s, t->posix, long_format);
     }
-    if (t->dev == NULL) {
+    if (t->dev == NULL && t->kind != SH_TARGET_SCRATCH) {
         sh_eprintf(s, "%s: %s: %s\n", cmd, t->posix, strerror(ENOENT));
         return 1;
     }
@@ -864,7 +790,7 @@ static int cmd_ls(sh_session_t *s, int argc, char **argv)
                 sh_printf(s, "%s:\n", targets[i]);
             }
             if (long_format) {
-                print_long(s, NULL, sh_basename(t.posix), NULL, t.pseudo);
+                print_long(s, &t, sh_basename(t.posix));
             } else {
                 sh_printf(s, "%s\n", sh_basename(t.posix));
             }
@@ -896,7 +822,7 @@ static int cmd_ls(sh_session_t *s, int argc, char **argv)
         /* A file argument prints as one line, like ls(1): the name, or the
          * long form when -l was asked for. */
         if (long_format) {
-            print_long(s, t.sce, sh_basename(t.posix), t.dev, NULL);
+            print_long(s, &t, sh_basename(t.posix));
         } else {
             sh_printf(s, "%s\n", sh_basename(t.posix));
         }
@@ -932,6 +858,7 @@ static int cmd_cat(sh_session_t *s, int argc, char **argv)
         sh_target_t t;
         ssize_t got;
         int fd;
+        int read_err = 0;
 
         if (resolve_arg(s, "cat", argv[i], &t) != 0) {
             status = 1;
@@ -952,9 +879,10 @@ static int cmd_cat(sh_session_t *s, int argc, char **argv)
                !sh_session_interrupted(s)) {
             sh_write(s, buf, (size_t)got);
         }
+        read_err = (got < 0) ? errno : 0; /* close below would clobber it */
         sh_target_close(fd);
         if (got < 0) {
-            sh_eprintf(s, "cat: %s: %s\n", argv[i], strerror(errno));
+            sh_eprintf(s, "cat: %s: %s\n", argv[i], strerror(read_err));
             status = 1;
         }
     }
@@ -969,7 +897,7 @@ static int cmd_cat(sh_session_t *s, int argc, char **argv)
 /* grep reads fd or stdin through one byte callback so SH_GREP_LINE_MAX is enforced in one place. */
 typedef struct {
     sh_session_t *s;
-    int fd;            /* >= 0 for a file, -1 for stdin */
+    int fd;            /* an open fd for a file, -1 for stdin; sh fds may be negative */
     int file_eof;      /* the file has been drained */
     char *rbuf;        /* read-ahead for a file, NULL to read straight through */
     size_t rpos, rlen;
@@ -982,7 +910,7 @@ static size_t grep_fill(void *vsrc, char *p, size_t n)
 {
     grep_src_t *src = vsrc;
 
-    if (src->fd >= 0) {
+    if (src->fd != -1) {
         ssize_t got;
 
         if (src->file_eof) {
@@ -1716,7 +1644,7 @@ done:
 
 /* Reads a source at an absolute offset for the backwards walk; stdin is buffered, not seeked. */
 typedef struct {
-    int fd;           /* >= 0 for a file, -1 for stdin */
+    int fd;           /* an open fd for a file, -1 for stdin; sh fds may be negative */
     char *stream;     /* stdin's bytes, once pulled */
     size_t streamed;  /* how many of them */
 } ht_src_t;
@@ -1729,7 +1657,7 @@ static ssize_t ht_read_at(void *vctx, void *p, size_t n, size_t off)
     ht_src_t *src = vctx;
     size_t have = 0;
 
-    if (src->fd < 0) {
+    if (src->fd == -1) {
         size_t left;
 
         if (off >= src->streamed) {
@@ -1742,7 +1670,7 @@ static ssize_t ht_read_at(void *vctx, void *p, size_t n, size_t off)
         memcpy(p, src->stream + off, n);
         return (ssize_t)n;
     }
-    if (lseek(src->fd, (off_t)off, SEEK_SET) == (off_t)-1) {
+    if (sh_fs_lseek(src->fd, (off_t)off, SEEK_SET) == (off_t)-1) {
         return -1;
     }
     while (have < n) {
@@ -1856,10 +1784,10 @@ static int ht_run(sh_session_t *s, const char *cmd, int is_tail, int by_bytes,
     src.stream = NULL;
     src.streamed = 0;
 
-    if (fd >= 0) {
+    if (fd != -1) {
         struct stat st;
 
-        if (fstat(fd, &st) != 0) {
+        if (sh_fs_fstat(fd, &st) != 0) {
             sh_eprintf(s, "%s: %s: %s\n", cmd, name, strerror(errno));
             free(buf);
             return 1;
@@ -2080,7 +2008,7 @@ static int to_load_fd(int fd, char **out, size_t *out_len)
         return -1;
     }
     for (;;) {
-        ssize_t n = read(fd, b + used, SH_TEXTOPS_BYTES_MAX - used);
+        ssize_t n = sh_target_read(fd, b + used, SH_TEXTOPS_BYTES_MAX - used);
 
         if (n < 0) {
             if (errno == EINTR) {
@@ -2568,7 +2496,6 @@ static int cmd_touch(sh_session_t *s, int argc, char **argv)
     }
     for (i = 1; i < argc; i++) {
         sh_target_t t;
-        struct timeval times[2];
         struct stat st;
         int fd;
 
@@ -2577,22 +2504,20 @@ static int cmd_touch(sh_session_t *s, int argc, char **argv)
             status = 1;
             continue;
         }
-        times[0].tv_sec = times[1].tv_sec = time(NULL);
-        times[0].tv_usec = times[1].tv_usec = 0;
         if (stat_target(&t, &st) == 0) {
-            if (utimes(t.sce, times) != 0) {
+            if (sh_fs_set_mtime(&t, time(NULL)) != 0) {
                 sh_eprintf(s, "touch: %s: %s\n", argv[i], strerror(errno));
                 status = 1;
             }
             continue;
         }
-        fd = open(t.sce, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) {
+        fd = sh_fs_open(&t, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd == -1) {
             sh_eprintf(s, "touch: %s: %s\n", argv[i], strerror(errno));
             status = 1;
             continue;
         }
-        close(fd);
+        sh_fs_close(fd);
     }
     return status;
 }
@@ -2602,17 +2527,22 @@ static int cmd_touch(sh_session_t *s, int argc, char **argv)
 static int make_dirs(sh_session_t *s, const char *cmd, const sh_target_t *leaf)
 {
     char so_far[SH_POSIX_PATH_MAX];
+    const char *root;
     size_t len;
     const char *p;
 
-    if (leaf->kind == SH_TARGET_ROOT || leaf->dev == NULL) {
+    if ((leaf->kind == SH_TARGET_ROOT || leaf->dev == NULL) &&
+        leaf->kind != SH_TARGET_SCRATCH) {
         sh_eprintf(s, "%s: %s: Read-only file system\n", cmd, leaf->posix);
         return -1;
     }
-    /* Start below the device root: it exists already and nothing may create it. */
-    snprintf(so_far, sizeof(so_far), "%s", leaf->dev->posix);
+    /* Start below the root of the namespace: it exists already and nothing may create
+     * it. The accessor, not dev->posix, so the scratch directory's own device stays
+     * the path layer's business. */
+    root = sh_target_root(leaf);
+    snprintf(so_far, sizeof(so_far), "%s", root);
     len = strlen(so_far);
-    p = leaf->posix + strlen(leaf->dev->posix);
+    p = leaf->posix + strlen(root);
     while (*p == '/') {
         p++;
     }
@@ -2648,7 +2578,7 @@ static int make_dirs(sh_session_t *s, const char *cmd, const sh_target_t *leaf)
             sh_eprintf(s, "%s: %s: %s\n", cmd, so_far, strerror(errno));
             return -1;
         }
-        if (mkdir(t.sce, 0755) != 0 && errno != EEXIST) {
+        if (sh_fs_mkdir(&t, 0755) != 0 && errno != EEXIST) {
             sh_eprintf(s, "%s: %s: %s\n", cmd, so_far, strerror(errno));
             return -1;
         }
@@ -2700,7 +2630,7 @@ static int cmd_mkdir(sh_session_t *s, int argc, char **argv)
             }
             continue;
         }
-        if (mkdir(t.sce, 0755) != 0) {
+        if (sh_fs_mkdir(&t, 0755) != 0) {
             sh_eprintf(s, "mkdir: %s: %s\n", targets[i], strerror(errno));
             status = 1;
         }
@@ -2709,14 +2639,14 @@ static int cmd_mkdir(sh_session_t *s, int argc, char **argv)
 }
 
 static int remove_tree(sh_session_t *s, const char *cmd, const sh_target_t *t,
-                       int top_level, int depth, sh_walk_t *w)
+                       int top_level, int depth)
 {
-    DIR *dir;
-    struct dirent *ent;
-    int failed = 0;
+    sh_fs_dir_t dir;
+    char name[NAME_MAX + 1];
+    int failed = 0, rc;
 
-    if (top_level && t->kind == SH_TARGET_DEVICE) {
-        sh_eprintf(s, "%s: %s: Cannot remove a device root\n", cmd,
+    if (top_level && sh_target_is_root(t)) {
+        sh_eprintf(s, "%s: %s: Refusing to remove a root directory\n", cmd,
                    t->posix);
         return 1;
     }
@@ -2725,55 +2655,50 @@ static int remove_tree(sh_session_t *s, const char *cmd, const sh_target_t *t,
                    t->posix);
         return 1;
     }
-    dir = opendir(t->sce);
-    if (dir == NULL) {
+    if (sh_fs_opendir(t, &dir) != 0) {
         sh_eprintf(s, "%s: %s: %s\n", cmd, t->posix, strerror(errno));
         return 1;
     }
-    while ((ent = readdir(dir)) != NULL) {
+    while ((rc = sh_fs_readdir(&dir, name, sizeof(name))) == 1) {
+        sh_fsctx_t fs;
+        sh_target_t child;
         struct stat st;
 
         sh_session_yield(s);
         if (sh_session_interrupted(s)) {
             break;
         }
-        if (sh_is_dot(ent->d_name)) {
+        if (sh_is_dot(name)) {
             continue;
         }
-        if (sh_join(w->a, sizeof(w->a), t->sce, ent->d_name) != 0 ||
-            sh_join(w->pa, sizeof(w->pa), t->posix, ent->d_name) != 0) {
+        fs.cwd = t->posix;
+        fs.home = t->posix;
+        if (sh_path_resolve(&fs, name, &child) != 0) {
             failed = 1;
             continue;
         }
-        if (stat(w->a, &st) != 0) {
-            sh_eprintf(s, "%s: %s: %s\n", cmd, w->pa, strerror(errno));
+        if (stat_target(&child, &st) != 0) {
+            sh_eprintf(s, "%s: %s: %s\n", cmd, child.posix, strerror(errno));
             failed = 1;
             continue;
         }
         if (!S_ISDIR(st.st_mode)) {
-            if (unlink(w->a) != 0) {
-                sh_eprintf(s, "%s: %s: %s\n", cmd, w->pa, strerror(errno));
+            if (sh_fs_unlink(&child) != 0) {
+                sh_eprintf(s, "%s: %s: %s\n", cmd, child.posix, strerror(errno));
                 failed = 1;
             }
             continue;
         }
-        {
-            sh_fsctx_t fs;
-            sh_target_t child;
-
-            fs.cwd = t->posix;
-            fs.home = t->posix;
-            if (sh_path_resolve(&fs, ent->d_name, &child) != 0) {
-                failed = 1;
-                continue;
-            }
-            if (remove_tree(s, cmd, &child, 0, depth + 1, w) != 0) {
-                failed = 1;
-            }
+        if (remove_tree(s, cmd, &child, 0, depth + 1) != 0) {
+            failed = 1;
         }
     }
-    closedir(dir);
-    if (rmdir(t->sce) != 0) {
+    sh_fs_closedir(&dir);
+    if (rc < 0) {
+        sh_eprintf(s, "%s: %s: %s\n", cmd, t->posix, strerror(errno));
+        return 1;
+    }
+    if (sh_fs_rmdir(t) != 0) {
         sh_eprintf(s, "%s: %s: %s\n", cmd, t->posix, strerror(errno));
         failed = 1;
     }
@@ -2841,7 +2766,7 @@ static int cmd_rm(sh_session_t *s, int argc, char **argv)
             continue;
         }
         if (!S_ISDIR(st.st_mode)) {
-            if (unlink(t.sce) != 0 && !force) {
+            if (sh_fs_unlink(&t) != 0 && !force) {
                 sh_eprintf(s, "rm: %s: %s\n", targets[i], strerror(errno));
                 status = 1;
             }
@@ -2858,18 +2783,8 @@ static int cmd_rm(sh_session_t *s, int argc, char **argv)
             status = 1;
             continue;
         }
-        {
-            sh_walk_t *w = malloc(sizeof(*w));
-
-            if (w == NULL) {
-                sh_eprintf(s, "rm: out of memory\n");
-                status = 1;
-                continue;
-            }
-            if (remove_tree(s, "rm", &t, 1, 0, w) != 0) {
-                status = 1;
-            }
-            free(w);
+        if (remove_tree(s, "rm", &t, 1, 0) != 0) {
+            status = 1;
         }
     }
     return status;
@@ -2910,7 +2825,7 @@ static int cmd_rmdir(sh_session_t *s, int argc, char **argv)
             status = 1;
             continue;
         }
-        if (rmdir(t.sce) != 0) {
+        if (sh_fs_rmdir(&t) != 0) {
             sh_eprintf(s, "rmdir: %s: %s\n", targets[i], strerror(errno));
             status = 1;
         }
@@ -2925,145 +2840,130 @@ static int cmd_rmdir(sh_session_t *s, int argc, char **argv)
 /* src and dst are sceIo paths for the calls; src_name and dst_name are the
  * POSIX spellings the user typed or would recognize, for errors. cmd names the
  * command speaking, since mv copies across devices too. */
-static int copy_file(sh_session_t *s, const char *cmd, const char *src,
-                     const char *src_name, const char *dst,
-                     const char *dst_name, char *buf)
+static int copy_file(sh_session_t *s, const char *cmd, const sh_target_t *src,
+                     const sh_target_t *dst, char *buf)
 {
     ssize_t got;
     int in, out;
+    int read_err = 0;
 
-    in = open(src, O_RDONLY);
-    if (in < 0) {
-        sh_eprintf(s, "%s: %s: %s\n", cmd, src_name, strerror(errno));
+    in = sh_fs_open(src, O_RDONLY, 0);
+    if (in == -1) {
+        sh_eprintf(s, "%s: %s: %s\n", cmd, src->posix, strerror(errno));
         return -1;
     }
-    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (out < 0) {
+    out = sh_fs_open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out == -1) {
         int saved = errno;
 
-        close(in);
-        sh_eprintf(s, "%s: %s: %s\n", cmd, dst_name, strerror(saved));
+        sh_fs_close(in);
+        sh_eprintf(s, "%s: %s: %s\n", cmd, dst->posix, strerror(saved));
         return -1;
     }
-    while ((got = read(in, buf, SSHD_COPY_BUFSIZE)) > 0) {
+    while ((got = sh_fs_read(in, buf, SSHD_COPY_BUFSIZE)) > 0) {
         ssize_t put = 0;
 
         sh_session_yield(s);
         while (put < got) {
-            ssize_t one = write(out, buf + put, (size_t)(got - put));
+            ssize_t one = sh_fs_write(out, buf + put, (size_t)(got - put));
 
             if (one <= 0) {
-                close(in);
-                close(out);
-                sh_eprintf(s, "%s: %s: %s\n", cmd, dst_name, strerror(errno));
+                int saved = errno; /* the closes below would clobber it */
+
+                sh_fs_close(in);
+                sh_fs_close(out);
+                sh_eprintf(s, "%s: %s: %s\n", cmd, dst->posix, strerror(saved));
                 return -1;
             }
             put += one;
         }
     }
-    close(in);
-    close(out);
+    read_err = (got < 0) ? errno : 0; /* and here */
+    sh_fs_close(in);
+    sh_fs_close(out);
     if (got < 0) {
-        sh_eprintf(s, "%s: %s: %s\n", cmd, src_name, strerror(errno));
+        sh_eprintf(s, "%s: %s: %s\n", cmd, src->posix, strerror(read_err));
         return -1;
     }
     return 0;
 }
 
 static int copy_tree(sh_session_t *s, const char *cmd, const sh_target_t *src,
-                     const sh_target_t *dst, int depth, sh_walk_t *w, char *buf)
+                     const sh_target_t *dst, int depth, char *buf)
 {
-    DIR *dir;
-    struct dirent *ent;
-    int failed = 0;
+    sh_fs_dir_t dir;
+    char name[NAME_MAX + 1];
+    int failed = 0, rc;
 
     if (depth > MAX_DEPTH) {
         sh_eprintf(s, "%s: %s: Too many levels of directories\n", cmd,
                    src->posix);
         return -1;
     }
-    if (mkdir(dst->sce, 0755) != 0 && errno != EEXIST) {
+    if (sh_fs_mkdir(dst, 0755) != 0 && errno != EEXIST) {
         sh_eprintf(s, "%s: %s: %s\n", cmd, dst->posix, strerror(errno));
         return -1;
     }
-    dir = opendir(src->sce);
-    if (dir == NULL) {
+    if (sh_fs_opendir(src, &dir) != 0) {
         sh_eprintf(s, "%s: %s: %s\n", cmd, src->posix, strerror(errno));
         return -1;
     }
-    while ((ent = readdir(dir)) != NULL) {
+    while ((rc = sh_fs_readdir(&dir, name, sizeof(name))) == 1) {
+        sh_target_t child_src, child_dst;
         struct stat st;
 
         sh_session_yield(s);
         if (sh_session_interrupted(s)) {
             break;
         }
-        if (sh_is_dot(ent->d_name)) {
+        if (sh_is_dot(name)) {
             continue;
         }
-        if (sh_join(w->a, sizeof(w->a), src->sce, ent->d_name) != 0 ||
-            sh_join(w->b, sizeof(w->b), dst->sce, ent->d_name) != 0 ||
-            sh_join(w->pa, sizeof(w->pa), src->posix, ent->d_name) != 0 ||
-            sh_join(w->pb, sizeof(w->pb), dst->posix, ent->d_name) != 0) {
+        if (sh_fs_child(&child_src, src, name) != 0 ||
+            sh_fs_child(&child_dst, dst, name) != 0) {
             failed = 1;
             continue;
         }
-        if (stat(w->a, &st) != 0) {
-            sh_eprintf(s, "%s: %s: %s\n", cmd, w->pa, strerror(errno));
+        if (stat_target(&child_src, &st) != 0) {
+            sh_eprintf(s, "%s: %s: %s\n", cmd, child_src.posix, strerror(errno));
             failed = 1;
             continue;
         }
         if (!S_ISDIR(st.st_mode)) {
-            if (copy_file(s, cmd, w->a, w->pa, w->b, w->pb, buf) != 0) {
+            if (copy_file(s, cmd, &child_src, &child_dst, buf) != 0) {
                 failed = 1;
             }
             continue;
         }
-        {
-            sh_fsctx_t fs;
-            sh_target_t child_src, child_dst;
-
-            fs.cwd = src->posix;
-            fs.home = src->posix;
-            if (sh_path_resolve(&fs, ent->d_name, &child_src) != 0) {
-                failed = 1;
-                continue;
-            }
-            fs.cwd = dst->posix;
-            fs.home = dst->posix;
-            if (sh_path_resolve(&fs, ent->d_name, &child_dst) != 0) {
-                failed = 1;
-                continue;
-            }
-            if (copy_tree(s, cmd, &child_src, &child_dst, depth + 1, w,
-                          buf) != 0) {
-                failed = 1;
-            }
+        if (copy_tree(s, cmd, &child_src, &child_dst, depth + 1, buf) != 0) {
+            failed = 1;
         }
     }
-    closedir(dir);
+    sh_fs_closedir(&dir);
+    if (rc < 0) {
+        sh_eprintf(s, "%s: %s: %s\n", cmd, src->posix, strerror(errno));
+        return -1;
+    }
     return failed ? 1 : 0;
 }
 
 /* `mv a dir` and `cp a dir` land inside dir. Rewrites dst in place. */
 static void land_in_dir(sh_target_t *dst, const sh_target_t *src)
 {
-    char sce[SH_SCE_PATH_MAX], posix[SH_POSIX_PATH_MAX];
+    sh_target_t child;
     struct stat st;
 
     if (dst->kind == SH_TARGET_ROOT || dst->kind == SH_TARGET_PSEUDO ||
-        dst->kind == SH_TARGET_PSEUDO_DIR ||
-        stat(dst->sce, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        dst->kind == SH_TARGET_PSEUDO_DIR) {
         return;
     }
-    if (sh_join(sce, sizeof(sce), dst->sce, sh_basename(src->posix)) != 0 ||
-        sh_join(posix, sizeof(posix), dst->posix,
-                sh_basename(src->posix)) != 0) {
+    if (stat_target(dst, &st) != 0 || !S_ISDIR(st.st_mode)) {
         return;
     }
-    snprintf(dst->sce, sizeof(dst->sce), "%s", sce);
-    snprintf(dst->posix, sizeof(dst->posix), "%s", posix);
-    dst->kind = SH_TARGET_PATH;
+    if (sh_fs_child(&child, dst, sh_basename(src->posix)) != 0) {
+        return;
+    }
+    *dst = child;
 }
 
 static int cmd_cp(sh_session_t *s, int argc, char **argv)
@@ -3126,26 +3026,17 @@ static int cmd_cp(sh_session_t *s, int argc, char **argv)
         }
         land_in_dir(&dst, &src);
         if (S_ISDIR(st.st_mode)) {
-            sh_walk_t *w = malloc(sizeof(*w));
-
             if (!recursive) {
                 sh_eprintf(s, "cp: %s: Is a directory\n", targets[i]);
                 status = 1;
                 continue;
             }
-            if (w == NULL) {
-                sh_eprintf(s, "cp: out of memory\n");
-                status = 1;
-                continue;
-            }
-            if (copy_tree(s, "cp", &src, &dst, 0, w, buf) != 0) {
+            if (copy_tree(s, "cp", &src, &dst, 0, buf) != 0) {
                 status = 1;
             }
-            free(w);
             continue;
         }
-        if (copy_file(s, "cp", src.sce, src.posix, dst.sce, dst.posix,
-                      buf) != 0) {
+        if (copy_file(s, "cp", &src, &dst, buf) != 0) {
             status = 1;
         }
     }
@@ -3184,26 +3075,35 @@ static int cmd_mv(sh_session_t *s, int argc, char **argv)
         }
         land_in_dir(&dst, &src);
 
-        /* sceIoRename cannot cross devices, so check before trying it and fall
-         * back to copy-then-delete rather than reporting something the user has
-         * to do by hand. */
-        if (src.dev == dst.dev) {
-            if (rename(src.sce, dst.sce) == 0) {
+        /* sceIoRename cannot cross devices, and the RAM store cannot rename
+         * onto a device path at all, so check before trying and fall back to
+         * copy-then-delete rather than reporting something the user has to do
+         * by hand. */
+        {
+            int same_side =
+                (src.kind == SH_TARGET_SCRATCH &&
+                 dst.kind == SH_TARGET_SCRATCH) ||
+                ((src.kind == SH_TARGET_DEVICE || src.kind == SH_TARGET_PATH) &&
+                 (dst.kind == SH_TARGET_DEVICE || dst.kind == SH_TARGET_PATH) &&
+                 src.dev == dst.dev);
+
+            if (same_side) {
+                if (sh_fs_rename(&src, &dst) == 0) {
+                    continue;
+                }
+                if (errno == EEXIST && sh_fs_unlink(&dst) == 0 &&
+                    sh_fs_rename(&src, &dst) == 0) {
+                    continue;
+                }
+                sh_eprintf(s, "mv: %s -> %s: %s\n", src.posix, dst.posix,
+                           strerror(errno));
+                status = 1;
                 continue;
             }
-            if (errno == EEXIST && unlink(dst.sce) == 0 &&
-                rename(src.sce, dst.sce) == 0) {
-                continue;
-            }
-            sh_eprintf(s, "mv: %s -> %s: %s\n", src.posix, dst.posix,
-                       strerror(errno));
-            status = 1;
-            continue;
         }
         {
             struct stat st;
             char *buf = malloc(SSHD_COPY_BUFSIZE);
-            sh_walk_t *w;
 
             if (buf == NULL) {
                 sh_eprintf(s, "mv: out of memory\n");
@@ -3217,28 +3117,19 @@ static int cmd_mv(sh_session_t *s, int argc, char **argv)
                 continue;
             }
             if (!S_ISDIR(st.st_mode)) {
-                if (copy_file(s, "mv", src.sce, src.posix, dst.sce, dst.posix,
-                              buf) != 0) {
+                if (copy_file(s, "mv", &src, &dst, buf) != 0) {
                     status = 1;
-                } else if (unlink(src.sce) != 0) {
+                } else if (sh_fs_unlink(&src) != 0) {
                     sh_eprintf(s, "mv: %s: %s\n", src.posix, strerror(errno));
                     status = 1;
                 }
                 free(buf);
                 continue;
             }
-            w = malloc(sizeof(*w));
-            if (w == NULL) {
-                sh_eprintf(s, "mv: out of memory\n");
-                status = 1;
-                free(buf);
-                continue;
-            }
-            if (copy_tree(s, "mv", &src, &dst, 0, w, buf) != 0 ||
-                remove_tree(s, "mv", &src, 1, 0, w) != 0) {
+            if (copy_tree(s, "mv", &src, &dst, 0, buf) != 0 ||
+                remove_tree(s, "mv", &src, 1, 0) != 0) {
                 status = 1;
             }
-            free(w);
             free(buf);
         }
     }
@@ -3315,6 +3206,26 @@ static void print_device_usage(sh_session_t *s, const sh_device_t *dev)
               dev->writable ? "rw" : "ro");
 }
 
+/* The RAM store's row: the data quota and what is in it. The entry and handle
+ * bounds are counted apart (see sh_tmp_usage_t), so `df` reports only the
+ * bytes; a full table or handle set says so on the command that hits it. */
+static void print_tmp_usage(sh_session_t *s)
+{
+    sh_tmp_store_t *store = sh_fs_store();
+    sh_tmp_usage_t u;
+    char free_h[16], total_h[16];
+
+    if (store == NULL) {
+        sh_printf(s, "%-8s  %10s  %10s  (not mounted)\n", sh_tmp()->posix, "-", "-");
+        return;
+    }
+    sh_tmp_store_usage(store, &u);
+    human_size(free_h, sizeof(free_h), (long long)(u.data_total - u.data_used));
+    human_size(total_h, sizeof(total_h), (long long)u.data_total);
+    sh_printf(s, "%-8s  %10s  %10s  RAM store (%u/%u names)\n", sh_tmp()->posix,
+              free_h, total_h, (unsigned)u.entries_used, (unsigned)u.entry_limit);
+}
+
 static int cmd_df(sh_session_t *s, int argc, char **argv)
 {
     const sh_device_t *devices;
@@ -3329,6 +3240,10 @@ static int cmd_df(sh_session_t *s, int argc, char **argv)
 
             if (resolve_arg(s, "df", argv[i], &t) != 0) {
                 status = 1;
+                continue;
+            }
+            if (t.kind == SH_TARGET_SCRATCH) {
+                print_tmp_usage(s);
                 continue;
             }
             if (t.dev == NULL) {
@@ -3346,6 +3261,9 @@ static int cmd_df(sh_session_t *s, int argc, char **argv)
             print_device_usage(s, &devices[i]);
         }
     }
+    /* The scratch directory is not a device but holds bytes, so plain `df`
+     * gives it a row too, after the devices. */
+    print_tmp_usage(s);
     return 0;
 }
 
@@ -3354,7 +3272,6 @@ static int cmd_df(sh_session_t *s, int argc, char **argv)
  * is the one place a recursive call's path survives the next call's loop. */
 typedef struct {
     sh_session_t *s;
-    sh_walk_t *w;
     char typed[SH_POSIX_PATH_MAX];
     int all, summary, human, failed;
 } du_ctx_t;
@@ -3393,18 +3310,20 @@ static int du_push(du_ctx_t *c, const char *name)
  * rounded up; the directory entry itself counts nothing. */
 static long long du_tree(du_ctx_t *c, const sh_target_t *t, int depth)
 {
-    DIR *dir = NULL;
-    struct dirent *ent;
+    sh_fs_dir_t dir;
+    char name[NAME_MAX + 1];
     long long total = 0;
+    int opened = 0, rc = 0;
 
     if (depth > MAX_DEPTH) {
         sh_eprintf(c->s, "du: %s: Too many levels of directories\n", c->typed);
         c->failed = 1;
-    } else if ((dir = opendir(t->sce)) == NULL) {
+    } else if ((opened = (sh_fs_opendir(t, &dir) == 0)) == 0) {
         sh_eprintf(c->s, "du: %s: %s\n", c->typed, strerror(errno));
         c->failed = 1;
     }
-    while (dir != NULL && (ent = readdir(dir)) != NULL) {
+    while (opened && (rc = sh_fs_readdir(&dir, name, sizeof(name))) == 1) {
+        sh_target_t child;
         struct stat st;
         int cut;
 
@@ -3412,12 +3331,12 @@ static long long du_tree(du_ctx_t *c, const sh_target_t *t, int depth)
         if (sh_session_interrupted(c->s)) {
             break;
         }
-        if (sh_is_dot(ent->d_name)) {
+        if (sh_is_dot(name)) {
             continue;
         }
-        cut = du_push(c, ent->d_name);
-        if (cut < 0 || sh_join(c->w->a, sizeof(c->w->a), t->sce, ent->d_name) != 0) {
-            sh_eprintf(c->s, "du: %s/%s: %s\n", c->typed, ent->d_name,
+        cut = du_push(c, name);
+        if (cut < 0 || sh_fs_child(&child, t, name) != 0) {
+            sh_eprintf(c->s, "du: %s/%s: %s\n", c->typed, name,
                        strerror(ENAMETOOLONG));
             c->failed = 1;
             if (cut >= 0) {
@@ -3425,7 +3344,7 @@ static long long du_tree(du_ctx_t *c, const sh_target_t *t, int depth)
             }
             continue;
         }
-        if (stat(c->w->a, &st) != 0) {
+        if (stat_target(&child, &st) != 0) {
             sh_eprintf(c->s, "du: %s: %s\n", c->typed, strerror(errno));
             c->failed = 1;
         } else if (!S_ISDIR(st.st_mode)) {
@@ -3436,24 +3355,16 @@ static long long du_tree(du_ctx_t *c, const sh_target_t *t, int depth)
                 du_print(c, kb);
             }
         } else {
-            sh_fsctx_t fs;
-            sh_target_t child;
-            int rc;
-
-            fs.cwd = t->posix;
-            fs.home = t->posix;
-            rc = sh_path_resolve(&fs, ent->d_name, &child);
-            if (rc != 0) {
-                sh_eprintf(c->s, "du: %s: %s\n", c->typed, strerror(rc));
-                c->failed = 1;
-            } else {
-                total += du_tree(c, &child, depth + 1);
-            }
+            total += du_tree(c, &child, depth + 1);
         }
         c->typed[cut] = '\0';
     }
-    if (dir != NULL) {
-        closedir(dir);
+    if (opened) {
+        sh_fs_closedir(&dir);
+    }
+    if (rc < 0) {
+        sh_eprintf(c->s, "du: %s: %s\n", c->typed, strerror(errno));
+        c->failed = 1;
     }
     if (!sh_session_interrupted(c->s) && (!c->summary || depth == 0)) {
         du_print(c, total);
@@ -3505,12 +3416,6 @@ static int cmd_du(sh_session_t *s, int argc, char **argv)
     if (n == 0) {
         targets[n++] = NULL; /* du with no argument means the cwd */
     }
-    c->w = malloc(sizeof(*c->w));
-    if (c->w == NULL) {
-        sh_eprintf(s, "du: out of memory\n");
-        free(c);
-        return 1;
-    }
     for (i = 0; i < n && !sh_session_interrupted(s); i++) {
         const char *typed = targets[i] ? targets[i] : ".";
         sh_target_t t;
@@ -3543,7 +3448,6 @@ static int cmd_du(sh_session_t *s, int argc, char **argv)
         du_tree(c, &t, 0);
     }
     i = c->failed;
-    free(c->w);
     free(c);
     return i;
 }
@@ -3676,8 +3580,10 @@ typedef struct {
     const char *tool;
 } fetch_ctx_t;
 
-/* Where curl or wget may put a file: resolved through the path layer, on a writable device, in a directory that exists. */
-static int fetch_resolve_out(void *ctx, const char *name, char *sce, size_t cap)
+/* Where curl or wget may put a file: resolved through the path layer, on a
+ * writable device or in the RAM store, in a directory that exists. The answer
+ * is the POSIX path, which the engine re-resolves when it opens the file. */
+static int fetch_resolve_out(void *ctx, const char *name, char *posix, size_t cap)
 {
     fetch_ctx_t *f = ctx;
     sh_session_t *s = f->s;
@@ -3691,15 +3597,15 @@ static int fetch_resolve_out(void *ctx, const char *name, char *sce, size_t cap)
     }
     fs_of(s, &fs);
     if (sh_parent(parent, sizeof(parent), t.posix) != 0 || sh_path_resolve(&fs, parent, &dir) != 0 ||
-        dir.kind == SH_TARGET_ROOT || stat(dir.sce, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        dir.kind == SH_TARGET_ROOT || stat_target(&dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
         sh_eprintf(s, "%s: %s: No such file or directory\n", f->tool, name);
         return -1;
     }
-    if (strlen(t.sce) >= cap) {
+    if (strlen(t.posix) >= cap) {
         sh_eprintf(s, "%s: %s: %s\n", f->tool, name, strerror(ENAMETOOLONG));
         return -1;
     }
-    memcpy(sce, t.sce, strlen(t.sce) + 1);
+    memcpy(posix, t.posix, strlen(t.posix) + 1);
     return 0;
 }
 
@@ -4209,6 +4115,10 @@ static int cmd_devices(sh_session_t *s, int argc, char **argv)
                   sh_device_present(&devices[i]) ? "present" : "not mounted",
                   devices[i].writable ? "" : "  (read-only)");
     }
+    /* Not a device, so its row gives the fact a person needs in place of a prefix:
+     * where the scratch directory lives and that a reboot clears it. */
+    sh_printf(s, "%-8s %-8s %s  %s\n", sh_tmp()->posix, "", "present",
+              sh_tmp()->note);
     return 0;
 }
 
@@ -4329,7 +4239,8 @@ static int cmd_help(sh_session_t *s, int argc, char **argv)
         sh_printf(s, " %s", table[i].name);
     }
     sh_printf(s, "\nType `help COMMAND` for one line of usage. Paths start at"
-                 " `/`: `/` lists the devices, `/ux0` is the memory card. Join up to %d commands"
+                 " `/`: `/` lists the devices, `/ux0` is the memory card, and `/tmp` is"
+                 " the RAM-backed scratch directory, cleared on reboot or app exit. Join up to %d commands"
                  " with ; && || (each a separate word, as with | and >). `alias` lists the shortcuts; an alias"
                  " expands only as the command word, follows other aliases (each at most once), and wins over a"
                  " builtin of the same name. `NAME=value` sets a session variable and $NAME or ${NAME} expands it: single"
@@ -4667,7 +4578,7 @@ static const sh_builtin_t builtins[] = {
     {"curl", cmd_curl,
      "curl [-LJOIfsSk] [-o FILE] URL -- fetch an http(s) URL; -L redirects, -O/-J name the file, -I headers, -f fail on HTTP errors, -s/-S quiet, -k skip certificate checks"},
     {"date", cmd_date, "date -- print the current date and time"},
-    {"devices", cmd_devices, "devices -- every Vita device and whether it is mounted"},
+    {"devices", cmd_devices, "devices -- every Vita device and whether it is mounted, and the RAM-backed scratch directory /tmp"},
     {"df", cmd_df, "df [DEVICE] -- free and total space per device"},
     {"du", cmd_du, "du [-ahks] [PATH...] -- size in 1K of each directory (st_size rounded up), -a files too, -s total only, -h readable"},
     {"echo", cmd_echo, "echo [-n] TEXT... -- print its arguments"},
@@ -5169,7 +5080,7 @@ static int run_command(sh_session_t *s, char **argv, int *quoted, int argc)
             status = 1;
             goto out;
         }
-        if (sh_session_redirect_start(s, t.sce, redir_append) != 0) {
+        if (sh_session_redirect_start(s, &t, redir_append) != 0) {
             sh_eprintf(s, "sh: %s: %s\n", redir_path, strerror(errno));
             status = 1;
             goto out;
@@ -5186,7 +5097,12 @@ static int run_command(sh_session_t *s, char **argv, int *quoted, int argc)
         status = cmd->fn(s, argc, argv);
     }
     if (redir_path != NULL) {
-        sh_session_redirect_end(s);
+        /* A redirect that failed to write (a full store, a card that filled
+         * mid-command) reports in redirect_end and makes the command fail,
+         * like sh reporting an I/O error on the output file. */
+        if (sh_session_redirect_end(s) != 0 && status == 0) {
+            status = 1;
+        }
     }
 out:
     if (in_started) {

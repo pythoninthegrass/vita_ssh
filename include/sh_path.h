@@ -15,11 +15,22 @@
  *   - Normalize in POSIX space, translate once, immediately before the sceIo
  *     call. Normalizing in sceIo space is where "ux0:../vs0:" bugs live: the
  *     sceIo path has no root to stop ".." at, so it walks into a sibling
- *     device. Here ".." clamps at the device root, which makes it impossible
- *     for a relative path to leave the device it started on.
+ *     device. Here ".." clamps at the root of the namespace it started in,
+ *     which makes it impossible for a relative path to leave the device it
+ *     started on.
  *   - Never guess a device. An unknown first component is ENOENT. Silently
  *     picking a writable device for a bad path turns a typo into a file in
  *     the wrong place.
+ *
+ * Two first components are not devices, and both are this file's business:
+ *
+ *   - "/" is a synthetic listing of the device table, with no sceIo spelling.
+ *   - "/tmp" is the scratch directory: RAM the server owns, with no sceIo
+ *     spelling either, so it resolves to its own target kind and every file
+ *     operation under it goes through the RAM store rather than libc. It
+ *     resolves like a device except that ".." may cancel its own name and land
+ *     on "/". Because the store path is built from already-normalized
+ *     components, ".." can never climb out of it sideways.
  */
 
 #include <stddef.h>
@@ -72,20 +83,61 @@ typedef enum {
   /* A pseudo-file: no sce spelling, so sh_path_sce() fails for it, which keeps it out of SFTP and libc. */
   SH_TARGET_PSEUDO,
   /* A directory of pseudo-files such as /etc: listable and stat-able, with no sce spelling. */
-  SH_TARGET_PSEUDO_DIR
+  SH_TARGET_PSEUDO_DIR,
+  /* A name under "/tmp": RAM held by the process, with no sceIo spelling for any
+   * of it. sh_path_sce() fails for it, so no libc call can ever be built from it;
+   * the file operations go through the RAM store instead. */
+  SH_TARGET_SCRATCH
 } sh_target_kind_t;
 
 typedef struct {
   sh_target_kind_t kind;
   const sh_device_t *dev;       /* the device the path sits on; NULL only for
-                                 * the synthetic "/" root and for a pseudo-file */
+                                 * the synthetic "/" root, a pseudo-file, and
+                                 * any name under "/tmp" */
   const sh_pseudo_t *pseudo;    /* the pseudo-file, set only for SH_TARGET_PSEUDO */
-  char sce[SH_SCE_PATH_MAX];    /* "ux0:vita/save/x.dat", "" for ROOT and PSEUDO */
+  /* The root of the namespace the path lives in: the device's POSIX name, the
+   * scratch directory's name, or "/". A caller that needs to know where a
+   * namespace begins asks this rather than reading dev->posix, which is how
+   * the scratch directory's device stays this file's business. Always a
+   * literal, never a pointer into the target. */
+  const char *root;
+  char sce[SH_SCE_PATH_MAX];    /* "ux0:/vita/save/x.dat", "" for ROOT, PSEUDO and SCRATCH */
   char posix[SH_POSIX_PATH_MAX];/* "/ux0/vita/save/x.dat", "/" for ROOT.
                                  * What $PWD holds: normalized, no trailing
                                  * slash, and the input `cd` was given may
                                  * have had none of that. */
 } sh_target_t;
+
+/* What the shell knows about its scratch directory. */
+typedef struct {
+  const char *posix; /* the name a person types: "/tmp" */
+  /* What `devices` and `help` tell a reader about it: that the bytes are RAM
+   * and that a reboot forgets them. Names no device. */
+  const char *note;
+} sh_tmp_t;
+
+/* The scratch directory, the tree's only writable name that is not a device. */
+const sh_tmp_t *sh_tmp(void);
+
+/* Boot mounts the RAM store and says so; the server's exit unmounts it. While
+ * the store is down every path that resolves into the scratch directory fails
+ * with ENODEV, rather than landing on some device. */
+void sh_tmp_set_available(int available);
+int sh_tmp_available(void);
+
+/* The scratch target's path within the RAM store: its posix name with "/tmp"
+ * removed, so "/tmp" itself is "/" and "/tmp/a/b" is "/a/b". Only meaningful
+ * for SH_TARGET_SCRATCH; the store's own paths omit the "/tmp" prefix. */
+const char *sh_target_scratch_path(const sh_target_t *t);
+
+/* The root of t's namespace, for callers that walk a path a component at a time
+ * or refuse to remove one. Never NULL. */
+const char *sh_target_root(const sh_target_t *t);
+
+/* True for "/" and for the name that begins a namespace -- a device root such as
+ * "/ux0", or the scratch directory -- which is what `rm -r` and `>` must refuse. */
+int sh_target_is_root(const sh_target_t *t);
 
 /* Per-call context. The cwd lives here and not in libc because libc's cwd is
  * a single static in lib_a-fs.o shared by the whole process: two sessions
@@ -112,7 +164,8 @@ int sh_path_resolve(const sh_fsctx_t *fs, const char *path, sh_target_t *out);
 /* sh_path_resolve + a copy, for callers that only want the syscall argument.
  * Fails with ENOTSUP when the path resolves to "/": the synthetic root has no
  * sceIo spelling, it is a listing of devices rather than a directory. Fails the
- * same way for a pseudo-file, which has no sceIo spelling either. */
+ * same way for a pseudo-file and for a name under "/tmp", which have no sceIo
+ * spelling either -- the bytes are RAM, not a device's. */
 int sh_path_sce(const sh_fsctx_t *fs, const char *path, char *out, size_t outlen);
 
 /* --- POSIX-side string helpers, no syscalls and no device knowledge --- */

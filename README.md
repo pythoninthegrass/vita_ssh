@@ -118,7 +118,7 @@ Each device has two directories under its own `data` directory: the server's, `v
 | `ux0:` internal storage or memory card | `ux0:data/home` | `/ux0/data/home` | yes — **use this one** |
 | `uma0:` a USB drive in the host port | `uma0:data/home` | `/uma0/data/home` | yes, while plugged in |
 | `xmc0:` the Vita TV's own card | `xmc0:data/home` | `/xmc0/data/home` | yes, while mounted |
-| `ur0:` RAM disk | `ur0:data/home` | `/ur0/data/home` | no — it is RAM |
+| `ur0:` internal system storage | `ur0:data/home` | `/ur0/data/home` | yes |
 
 Why a list rather than one path: which partition a homebrew app can actually write is something only the device knows. `ux0:` is the one every file manager reaches, but it is not guaranteed to be present (a PCH-2000 with no card), writable, or roomy. So:
 
@@ -409,10 +409,22 @@ long as it takes to answer.
 
 `wget [-q] [-O FILE] [--no-check-certificate] [--content-disposition] URL` is the same engine under wget's defaults, not a second HTTP client: `wget URL` behaves like `curl -L -f -O URL`, so it follows up to 10 redirects, exits nonzero on an HTTP 4xx or 5xx without saving the error page, and saves into the current directory under the URL's last path segment. Certificate checks, the 256 MB cap, the timeouts, the `NAME.part` handling and the file-name rules above are the same code, so the two can never disagree about whether a download was safe. `-O FILE` names the file (resolved through the path layer, with the writability check) and always wins over a server-supplied name; `-O -` writes the body to the terminal. `--content-disposition` is wget's spelling of `-J`. `-q` hides the progress meter, and an error still prints. `-r`, `-p` and `-m` are refused (`wget: -r: recursive download is not supported`) rather than ignored. Differences from GNU wget: an existing file is replaced, not kept as `NAME.1`, and the exit status is curl's code (**22** for an HTTP error, **28** timeout, **60** certificate, **63** size limit, **2** for a bad command line) rather than wget's 1 to 8.
 
-`/` lists the mounted devices and `/ux0` is the memory card; `devices` and `df` tell you
-what is actually there. Quoting (`'…'`, `"…"`, `\`) works, `*` and `?` expand in arguments
-unless quoted, and the line editor keeps 12 lines of history per session. `help` and
-`help COMMAND` are the reference on the device.
+`/` lists the mounted devices, `/ux0` is the memory card and `/tmp` is the scratch
+directory; `devices` and `df` tell you what is actually there. Quoting (`'…'`, `"…"`, `\`)
+works, `*` and `?` expand in arguments unless quoted, and the line editor keeps 12 lines of
+history per session. `help` and `help COMMAND` are the reference on the device.
+
+`/tmp` is a RAM-backed scratch store the server owns: fixed quotas of **4 MiB** of file
+data, **127** files and directories, and **32** open handles, checked apart, so a full
+data quota says "No space left on device", a full name table does too, and opening one
+handle too many says "Too many open files". It shares nothing with `/ur0/tmp` or any
+device, and it exists only while the server app runs: a reboot, a crash or an app exit
+clears it, and nothing is written to persistent storage on its behalf. Only shell
+commands reach it (SFTP does not yet: it answers `/tmp` names with "Permission denied"
+until a later task bridges it); `cd /tmp && cd ..` lands on `/`, and `/tmp/../ux0/data/x`
+is the ux0 file. The read-only `$TMPDIR` is `/tmp`. `df /tmp` shows the data quota and
+how many names are used, so you can watch it fill. The server keeps its host key,
+`authorized_keys`, and log in the data directories listed above, not in `/tmp`.
 
 The Vita has no filesystem root, so two names are answered by the server itself rather
 than by sceIo: `/` (the device table) and `/etc/os-release`, which `cat`, `ls` and `stat`
