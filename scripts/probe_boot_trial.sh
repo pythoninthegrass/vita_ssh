@@ -143,6 +143,20 @@ pull_logs() {
   dev 'ls /ux0/data' | sed -nE 's/.*(psp2core-[^ ]*).*/\1/p' >"$dir/dumps.txt"
   printf 'crash reports on the card: %s, newest %s\n' \
     "$(wc -l <"$dir/dumps.txt" | tr -d ' ')" "$(newest_dump "$dir/dumps.txt")"
+  # The chronology the trial exists to capture, dated from the log's own two clocks:
+  # one line per app session with the kernel-boot window its uptime fields allow.
+  # Oldest first, because the control compares each session with the one before it and a
+  # reset can be logged in the generation that the rotation is about to destroy.
+  local -a logs=()
+  [ -s "$dir/sshd.log.old" ] && logs+=("$dir/sshd.log.old")
+  [ -s "$dir/sshd.log" ] && logs+=("$dir/sshd.log")
+  if [ ${#logs[@]} -gt 0 ]; then
+    (cd "$(dirname "$0")/.." && uv run --quiet scripts/log_boot_windows.py --check "${logs[@]}") \
+      >"$dir/boot-windows.txt" 2>&1
+    printf 'boot windows: %s (see boot-windows.txt); %s\n' \
+      "$(grep -c '^session ' "$dir/boot-windows.txt" | tr -d ' ')" \
+      "$(grep -o 'boot [0-9:]*\.\.[0-9:]*' "$dir/boot-windows.txt" | head -1)"
+  fi
 }
 
 # What was in flight at 19:36 on 2026-11-21, in that shape: one-shots and transfers.
