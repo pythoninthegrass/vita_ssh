@@ -4,7 +4,7 @@
 # its first prompt and df /tmp is sampled at peak.
 #
 # One-shot probe, run from a workstation against a device running the server:
-#   scripts/probe_tmp_load.sh any@192.168.8.57
+#   scripts/probe_tmp_load.sh <user>@<vita-ip>
 # It leaves /tmp empty and removes its own device files.
 set -u
 HOST=${1:-}
