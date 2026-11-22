@@ -64,22 +64,22 @@ The wall-clock field is the device's RTC, which matched this workstation's local
 
 ### Dating a boot: intersect every line's window, then check the method on a known reset
 
-Each line says the kernel booted in `[wall - (minutes+1)*60, wall - minutes*60]`. A session's lines must all hold, so its boot window is their intersection; an empty intersection means the session crossed a boot, and two sessions with disjoint windows are two boots. Applied to the surviving logs, all seven sessions agree on one boot:
+Each line says the kernel booted in `[wall - (minutes+1)*60 - 2s, wall - minutes*60 + 2s]`: the field is `floor(uptime_seconds/60)`, so the seconds inside the minute are unknown, and the two clocks in one line are read by separate `sceRtc` and `sceKernelGetSystemTimeWide` calls that sit about a second apart (visible as one wall second carrying two minute values, always at the second of the minute the boot landed in). A session's lines must all hold, so its boot window is their intersection; an empty intersection means the session crossed a boot, and two sessions with disjoint windows are two boots. `scripts/log_boot_windows.py` computes this and its `--check` runs the control below. Applied to the surviving logs:
 
 | session | first line | last line | lines | uptime field | boot window |
 | --- | --- | --- | --- | --- | --- |
-| old/1 | 11-21 17:25:39 | 11-21 23:38:10 | 569 | 1..374 | 17:23:40 |
-| old/2 | 11-21 23:38:18 | 11-21 23:42:18 | 144 | 374..378 | 17:23:36..17:23:45 |
-| old/3 | 11-21 23:42:26 | 11-22 00:15:10 | 6,408 | 378..411 | 17:23:40 |
-| cur/1 | 11-22 00:15:17 | 11-22 00:15:55 | 102 | 411..412 | 17:23:27..17:23:45 |
-| cur/2 | 11-22 00:16:03 | 11-22 00:33:04 | 2,229 | 412..429 | 17:23:40 |
-| cur/3 | 11-22 00:33:12 | 11-22 00:35:47 | 672 | 429..432 | 17:23:40..17:23:41 |
+| old/1 | 11-21 17:25:39 | 11-21 23:38:10 | 569 | 1..374 | 17:23:38..17:23:42 |
+| old/2 | 11-21 23:38:18 | 11-21 23:42:18 | 144 | 374..378 | 17:23:34..17:23:47 |
+| old/3 | 11-21 23:42:26 | 11-22 00:15:10 | 6,408 | 378..411 | 17:23:38..17:23:42 |
+| cur/1 | 11-22 00:15:17 | 11-22 00:15:55 | 102 | 411..412 | 17:23:25..17:23:47 |
+| cur/2 | 11-22 00:16:03 | 11-22 00:33:04 | 2,229 | 412..429 | 17:23:38..17:23:42 |
+| cur/3 | 11-22 00:33:12 | 11-22 00:58:59 | 892 | 429..455 | 17:23:38..17:23:43 |
 
-The kernel booted at **2026-11-21 17:23:40**, and no session disagrees. The method was then checked against the resets the same card logged on 11-22: `reboot: issuing scePowerRequestColdReset()` at 00:58:59 is followed by a session whose window is 00:59:04, 27,324 s after the boot every earlier session implied, and the next reset at 01:00:19 by a session at 01:00:24. A real cold reset moves the window by hours, so the method sees one.
+The kernel booted between **17:23:38 and 17:23:42 on 2026-11-21**, and no session disagrees. The method was then checked against the resets the same card logged on 11-22: `reboot: issuing scePowerRequestColdReset()` at 00:58:59 is followed by a session whose window is 00:59:02..00:59:06, 27,324 s after the boot every earlier session allowed, and the next reset at 01:00:19 by a session at 01:00:22..01:00:26. A real cold reset moves the window by hours and drops the uptime field to 0, so the method sees one; the two checks in the script are exactly those two movements.
 
 ### What the record rules out for 19:36, and the one state it cannot
 
-- Device reboot. Session old/1 runs 17:25:39 to 23:38:10 as one session with one start line; the 23:38:10 line sits in minute 374 of the 17:23:40 boot. A reset at 19:36 would have left that line in minute 242 instead, and left a second `=== VitaSSHd starting` at ~19:40 the way the 23:38:18 relaunch did.
+- Device reboot. Session old/1 runs 17:25:39 to 23:38:10 as one session with one start line; the 23:38:10 line sits in minute 374 of the 17:23:38..42 boot. A reset at 19:36 would have left that line in minute 242 instead, and left a second `=== VitaSSHd starting` at ~19:40 the way the 23:38:18 relaunch did.
 - Suspend across the silence. Between 17:28:49 (minute 5) and 23:37:27 (minute 373) the kernel clock advanced 368 minutes, 22,080 s, while the wall clock advanced 22,118 s: a 38 s difference against a field that is only accurate to the minute at each end. The system timer stops for a suspend and the wall clock does not, so the device sat awake and idle for those 6 h 09 min.
 - Refusal at the session cap. `refused <peer>: 4 sessions already open` is logged by `on_incoming()` whenever the table is full (seen at 01:44:17 and 01:47:17 on 11-22 for other reasons); no such line is in the window.
 - Crash. The newest report in `ux0:/data` is `psp2core-1794883633-0x0004f23abb-eboot.bin.psp2dmp` at 2026-11-16 20:47. The card holds 10 dumps and none of them is from 11-21, and the same count and newest timestamp held after the reboot trial on 11-22, so the event produced no report.
@@ -89,7 +89,7 @@ That last state is the one left standing, and it is the state the rebuild cannot
 
 ### The one state that is explained, and it is not a defect
 
-The boot the windows prove for that evening is 17:23:40, and the app's first line is 17:25:39 in minute 1 of that boot, so the title was launched somewhere between 17:24:40 and 17:25:39. For one to two minutes the device was up, answering ping, with nothing bound to 22 because nothing had been launched: the field report's exact shape, and the documented behavior of `scePowerRequestColdReset()`, which relaunches nothing. That is also the part of the evening the record cannot show, since the rotation at 00:15 destroyed the generation holding it.
+The boot the windows prove for that evening is 17:23:38..42, and the app's first line is 17:25:39 in minute 1 of that boot, so the title was launched somewhere between 17:24:38 and 17:25:39. For one to two minutes the device was up, answering ping, with nothing bound to 22 because nothing had been launched: the field report's exact shape, and the documented behavior of `scePowerRequestColdReset()`, which relaunches nothing. That is also the part of the evening the record cannot show, since the rotation at 00:15 destroyed the generation holding it.
 
 ### A different state that reproduces on demand and looks the same to a user
 
@@ -102,10 +102,11 @@ Four sessions open at once, from the workstation at 01:44 on 11-22:
 
 ### Trials and remaining unknowns
 
-- Real reboot trials: **1**, at 11:56 on 11-22, clean. `reboot now` accepted 11:56:10; the port stopped answering at +19 s; TCP refused for 17 s; TCP connected at +36 s and a login ran a command at +38 s. The app's own start line is 11:56:46 with the uptime field in minute 0, so the kernel clock started between 11:55:46 and 11:56:46; intersected with the watch still seeing the port open at 11:56:28, the boot landed in `(11:56:28, 11:56:46]`. So the reset took 18 to 36 s to reach the kernel clock and the title was launched within the next minute — the icon press, which is the 17 s of refusal: nothing relaunches it after `scePowerRequestColdReset()`. The full client sequence passed after the boot and the crash-report listing was unchanged at 10 files, newest 2026-11-16 20:47.
+- Real reboot trials: **1**, at 11:56 on 11-22, clean. `reboot now` was accepted and `reboot: issuing scePowerRequestColdReset()` is the last line of that generation. The app's next start line is 11:56:46 with the uptime field in minute 0, and that session's window puts the kernel boot in `11:55:48..11:56:48`. The workstation watch, in its own clock, saw the port stop answering 19 s after the reset was asked for, refuse TCP for 17 s, answer TCP at +36 s, and take a login with a command at +38 s. The full client sequence passed after the boot and the crash-report listing was unchanged at 10 files, newest 2026-11-16 20:47.
+- How to read those two records together. The log dates the boot to a minute, not a second, and the watch counts polls at a nominal 1 s cadence with a couple of seconds of probe time in each, so neither is a stopwatch and the two clocks were never calibrated against each other. What can be said is the order and the shape, and both agree: the old app stopped answering, TCP was refused for a bounded window while the title sat unlaunched, and the icon press closed it, because `scePowerRequestColdReset()` relaunches nothing. The reset-to-boot gap the log narrows best is 3 to 7 s, from the reset line at 00:58:59 to the boot window of the session after it (00:59:02..00:59:06), and even that assumes the RTC's offset is the same on both sides of the reset, which is not measured.
 - Three more runs of the same harness with `NO_REBOOT=1` exercised every stage but the reset; all passed.
 - Whether the app exits on its own without leaving a dump: no evidence either way, and the record cannot produce any, because the app is the only thing that writes its own log.
-- Whether the reported event was the home Vita at 19:36 on 11-21 at all. The boot the windows prove that evening is 17:23:40, the log begins at 17:25:39 (the app's launch, ~2 min after that boot), and everything the app logged before it was destroyed by the rotation at 00:15.
+- Whether the reported event was the home Vita at 19:36 on 11-21 at all. The boot the windows prove that evening is 17:23:38..42, the log begins at 17:25:39 (the app's launch, ~2 min after that boot), and everything the app logged before it was destroyed by the rotation at 00:15.
 - Whether more reboot trials reproduce anything: 1 trial so far.
 
 ### Two gaps this investigation found, neither of which is the reported defect
