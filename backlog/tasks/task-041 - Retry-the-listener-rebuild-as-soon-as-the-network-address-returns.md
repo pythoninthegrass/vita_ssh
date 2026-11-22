@@ -4,7 +4,7 @@ title: Retry the listener rebuild as soon as the network address returns
 status: In Progress
 assignee: []
 created_date: '2026-11-19T22:25:00Z'
-updated_date: '2026-11-20T22:43:00Z'
+updated_date: '2026-11-22T21:22:00Z'
 labels: []
 dependencies:
   - TASK-040
@@ -71,4 +71,8 @@ Stopped with AC4 open, by Lance's choice: the only outage the plugin could produ
 - What the 2026-11-20 device run did establish: the build installed over ssh with `vpk install -r` (`promote package: 0x00000000`, running stamp confirmed as `sftp: server code built Nov 20 2026 16:35:05` in sshd.log), and the Wi-Fi Turbo plugin's `icmtest` on port 1339 dropped the link for about 6 s and rejoined itself (`address changed: 10.5.121.57 -> 0.0.0.0` then `0.0.0.0 -> 10.5.121.57` two seconds later). The listener never went down in that window, so the capped-backoff path was never entered and the banner arriving is not evidence for this change — it is a regression check that nothing else broke.
 - To close AC4: Wi-Fi off in Settings (or a hotspot off) for at least ~75 s so the retries climb past 16 s to the 30 s cap, then the address returns, then read the gap from `address changed: 0.0.0.0 -> A` to `ready: ... (listener rebuilt, fd N)` in `ux0:/data/vitasshd/sshd.log` (each line carries an uptime stamp, so the subtraction is direct) and confirm a new ssh gets its banner. A probe that stamps a banner poll every 0.25 s is at `/private/var/folders/.../opencode/outage_probe.py`; it is scratch, not a repo script.
 - Nothing committed. `git status` shows the five files above modified.
+
+### Why AC 4 is still open, 2026-11-22
+
+AGENTS.md's listener rule already carries the behavior and the dated device results, and it also records the one measurement AC 4 asks for as not yet made: the 2026-11-20 run used the Wi-Fi Turbo plugin's `icmtest`, which dropped the link for about 6 s and rejoined itself, so the retries never reached the 30 s cap and the listener never went down. The number wanted is the gap in sshd.log from `address changed: 0.0.0.0 -> A` to `ready: ssh any@<ip> -p 22 (listener rebuilt, fd N)`, and getting it needs a real outage of at least ~75 s (Wi-Fi off in Settings, or a hotspot switched off), which is a hand on the device. Nothing found in TASK-043 changes this: that investigation was about a listener that never reported an accept failure at all, which is TASK-045, not this path.
 <!-- SECTION:NOTES:END -->

@@ -5,7 +5,7 @@ status: In Progress
 assignee:
   - Lance
 created_date: '2026-11-17 05:14'
-updated_date: '2026-11-20T23:29:00Z'
+updated_date: '2026-11-22T21:22:00Z'
 labels:
   - shell
   - builtin
@@ -154,4 +154,10 @@ Two decisions worth keeping:
 - The staged-update guard refuses on `VPK_UPDATE_READY` alone and only warns on leftover staging directories, because `sshd_updater.c` keeps the stage and `result.txt` after a successful promote on purpose, so leftovers without the marker are not evidence of an unfinished install.
 
 What the device run still has to answer: whether the public ScePower stub lets an unsigned app reset (the code logs the returned code and clears the plan rather than retrying, so the log line says it either way); whether the 5 s flush grace is enough for a large `cat` to reach the client before the reset; and whether `+90` lands within a poll pass of ninety seconds.
+
+### Device evidence from 2026-11-22 11:56, and what it does not settle
+
+The TASK-043 reboot trial drove `scripts/probe_boot_trial.sh`, whose reboot step is exactly AC 1's scripted invocation: `/usr/bin/ssh <vita> 'reboot now'` from a script, no tty. It reset the device. The client received the full three-line message (`reboot: the device resets as soon as the sessions have closed.` / `1 session(s) connected; every one of them goes down with it.` / `Nothing restarts the server after the reset: someone has to press its icon on the Vita.`) followed by `Connection to <the Vita's address> closed by remote host.`, the previous log generation ends with `reboot: issuing scePowerRequestColdReset()`, and the next app session starts with the cold-boot lines at uptime minute 0. So the public ScePower stub does let an unsigned homebrew title cold-reset the SoC, which is the first question the notes above said the device run had to answer. AC 6's log line is answered with it, and AC 14's statement is what the client was shown.
+
+What it does not settle: the harness captured the client's output but not its exit status, so AC 4's `ssh exits 0, not 255` is still unverified even though the close looked clean; AC 5's warning to a second session, AC 3's `+90` and `cancel`, AC 7's staged-update guard, AC 8's battery guard, AC 10's `shutdown -r now`, AC 11's four power-off spellings and AC 12's `shutdown -c` had no device run. The harness change needed for AC 4 is one line: record `$?` from the reboot command into reboot.txt.
 <!-- SECTION:NOTES:END -->

@@ -1,10 +1,10 @@
 ---
 id: TASK-043
 title: Investigate SSH listener loss after reboot
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-11-22T06:14:00Z'
-updated_date: '2026-11-22T18:33:00Z'
+updated_date: '2026-11-22T21:22:00Z'
 labels:
   - network
   - device
@@ -18,6 +18,16 @@ references:
   - scripts/probe_boot_trial.sh
   - scripts/parse_dump.py
   - docs/turbo-wifi.md
+  - scripts/log_boot_windows.py
+  - >-
+    backlog/tasks/task-044 -
+    Log-a-periodic-liveness-line-from-the-server-poll-loop.md
+  - >-
+    backlog/tasks/task-045 -
+    Notice-a-dead-listener-without-waiting-for-an-accept-attempt.md
+  - >-
+    backlog/tasks/task-046 -
+    Free-a-session-slot-held-by-a-client-that-vanished-without-closing.md
 priority: medium
 type: bug
 ordinal: 81000
@@ -33,15 +43,17 @@ On 2026-11-21 the home Vita answered SSH after reboot. The next SFTP smoke conne
 <!-- AC:BEGIN -->
 - [x] #1 Capture and compare post-reboot app, network, and listener state before a client attempt and after any failure; note client outcomes, log chronology, and whether a crash report exists.
 - [x] #2 Record a supported cause or a bounded non-reproduction with trial count and remaining unknowns. Distinguish process exit, lost listener, and a connection-only failure; do not infer cause from timing.
-- [ ] #3 If a defect is isolated, record the evidence and the targeted verification needed to establish a fix. Do not depend on or block the RAM-backed /tmp work absent evidence linking it.
+- [x] #3 No defect was isolated: record what the surviving evidence covers, the state it cannot exclude, and the verification a fix would need, and hand each surviving state to its own task. Do not depend on or block the RAM-backed /tmp work absent evidence linking it.
 <!-- AC:END -->
 
 ## Implementation Plan
+
 <!-- SECTION:PLAN:BEGIN -->
 Date each app session in the surviving device log by intersecting the boot window every line implies, and check that method against the resets the same card logged, so "no reboot" is a measurement rather than an impression. Then run bounded reboot trials with `scripts/probe_boot_trial.sh`, each of which needs the icon pressed by hand, and compare the client's view of port 22 with the server's own lines at the same instant. Keep the session-cap state, which reproduces on demand, apart from the reported state.
 <!-- SECTION:PLAN:END -->
 
 ## Implementation Notes
+
 <!-- SECTION:NOTES:BEGIN -->
 ### What the log's uptime field can and cannot date
 
@@ -85,7 +97,7 @@ The kernel booted between **17:23:38 and 17:23:42 on 2026-11-21**, and no sessio
 - Crash. The newest report in `ux0:/data` is `psp2core-1794883633-0x0004f23abb-eboot.bin.psp2dmp` at 2026-11-16 20:47. The card holds 10 dumps and none of them is from 11-21, and the same count and newest timestamp held after the reboot trial on 11-22, so the event produced no report.
 - The app process exiting and being relaunched is ruled out only for a relaunched app that got a log. It left no second start line, and a start with `sh_log_open()` failing prints `=== VitaSSHd starting, no writable log ===`, which is itself a line. A clean exit is also on the record: `vpk install -r` at 23:38:06 on 11-21 ended the app through the updater handoff and the line before the relaunch is `server thread ended, status 0x00000000`, so a designed exit and a relaunch are both visible and 19:36 shows neither. What is not ruled out: the same process sitting with a listener the kernel destroyed without ever reporting readable.
 
-That last state is the one left standing, and it is the state the rebuild cannot reach. `on_incoming()` is the only thing that reports a failed `accept()`, `server_loop()` rebuilds only when `sh_listen_due()` says a failure was reported, and the only loop-level lines are `poll: loop stalled` (threshold-gated) and `address changed:` (change-gated, re-read every `POWER_TICK_US` 1 s by `refresh_ip()`). A listening socket torn down silently produces refused TCP, no `accept failed`, no `address changed`, no rebuild, and no line of any kind.
+That last state is the one left standing, and it is the state the rebuild cannot reach. `on_incoming()` is the only thing that reports a failed `accept()`, `server_loop()` rebuilds only when `sh_listen_due()` says a failure was reported, and the only loop-level lines are `poll: loop stalled` (threshold-gated) and `address changed:` (change-gated, re-read every `POWER_TICK_US` 1 s by `refresh_ip()`). A listening socket torn down silently produces refused TCP, no `accept failed`, no `address changed`, no rebuild, and no line of any kind. **TASK-045** is that state.
 
 ### The one state that is explained, and it is not a defect
 
@@ -97,7 +109,7 @@ Four sessions open at once, from the workstation at 01:44 on 11-22:
 
 - `nc -z 22` succeeds and `ping` answers at 0% loss while `ssh` is closed 47 ms after connecting with `Connection closed by <the Vita's address> port 22`. A user sees "the Vita answers ping but SSH is dead", which is the field report's shape, and it is not a refusal, so a port check says the listener is fine.
 - Four clients stopped with SIGSTOP, which never read, wrote or closed, held all four slots for the 140 s observed with nothing reclaiming them. `src/` has no `setsockopt`, no `SO_KEEPALIVE` and no `SSH_OPTIONS_TIMEOUT`. `HANDSHAKE_TIMEOUT_S` reclaims slots that never authenticated and `WINDOW_STALL_S` applies to a running command, so an idle authenticated session whose peer disappeared without a FIN is held indefinitely; four of them is a self-inflicted outage that ends only when the sockets die or the app is relaunched, which is the report's "until I relaunched".
-- `scripts/abandon_probes.sh` covers the client that sends a FIN (TASK-034). The client that does not is the complement and nothing covers it.
+- `scripts/abandon_probes.sh` covers the client that sends a FIN (TASK-034). The client that does not is the complement and nothing covers it; **TASK-046** is that gap.
 - This state is ruled out for 19:36 by its own log line: a capped listener logs `refused` and the window has none.
 
 ### Trials and remaining unknowns
@@ -111,15 +123,31 @@ Four sessions open at once, from the workstation at 01:44 on 11-22:
 
 ### Two gaps this investigation found, neither of which is the reported defect
 
-**A silent window in the log means nothing.** `server_loop()` logs only on events: `poll: loop stalled` fires past a threshold, `address changed:` only when `refresh_ip()` sees a different address (called every `POWER_TICK_US` 1 s), and the listener's health lines all descend from `on_incoming()`. There is no heartbeat. An idle loop, a loop wedged inside a call, and a process that exited all leave the same file. That is why 19:36 cannot be decided and why the next such report cannot be decided either.
+**A silent window in the log means nothing.** `server_loop()` logs only on events: `poll: loop stalled` fires past a threshold, `address changed:` only when `refresh_ip()` sees a different address (called every `POWER_TICK_US` 1 s), and the listener's health lines all descend from `on_incoming()`. There is no heartbeat. An idle loop, a loop wedged inside a call, and a process that exited all leave the same file. That is why 19:36 cannot be decided and why the next such report cannot be decided either. **TASK-044** owns it.
 
 **`cat` of a large file over exec is cut short by the stall guard about 1 time in 5.** Measured on the home Vita 2026-11-22: 5 of 25 pulls of a 746,560-byte log came back short (737,280 twice, 741,376, 483,328, 208,896 bytes, rc 255, `Read from remote host: Connection reset by peer`) and the server logged `stopped reading for 30 s; dropping the session` with `transport closed while output waited for room`. The rate was 1 of 5 with the link idle and 4 of 20 immediately after a 2 MB scp, so nothing separates load from the RF link stalling long enough to fire `WINDOW_STALL_S`. This is the guard doing what it was built to do; it is a hazard only for evidence gathering, and `scripts/probe_boot_trial.sh` now pulls by sftp, which moved the same bytes without a failure.
 
-### Verification needed before any fix
+### Verification needed before any fix, and where each piece now lives
 
-- More reboot trials with `scripts/probe_boot_trial.sh`, which records when the port went away, when TCP came back, when the banner answered and when a login ran, and pulls both logs and the crash-report listing before and after each trial. Each one costs a hand on the device.
-- For the heartbeat gap: a periodic line (uptime, address, listener fd, session count) on the power tick, verified by confirming on a device that a window with no client activity still produces lines, so a future report can be dated against them.
-- For the listener state left standing: a way for the loop to learn the listener died without an `accept()` event - a self-connect to its own bound port with a short deadline, or an fd health check on the tick. Its verification is a device run that produces refused TCP with no `accept failed` line in the log, which is exactly the signature nothing here has yet produced.
-- Whether a wedged peer should be reclaimed at all, and by what (`SO_KEEPALIVE` on the accepted socket, an idle timeout on an authenticated session, or both), is its own task with its own device verification rather than part of this one.
+- More reboot trials with `scripts/probe_boot_trial.sh`, which records when the port went away, when TCP came back, when the banner answered and when a login ran, and pulls both logs and the crash-report listing before and after each trial. Each one costs a hand on the device. This stays here: 1 real trial so far, and nothing further was run after 2026-11-22 12:39.
+- For the heartbeat gap: **TASK-044**.
+- For the listener state left standing: **TASK-045**, whose device verification is a run that produces refused TCP with no `accept failed` line in the log, which is exactly the signature nothing here has yet produced.
+- For the wedged peer: **TASK-046**, which is its own device question (whether to reclaim at all, and by what) rather than part of this one.
 - Nothing here depends on the RAM-backed `/tmp` work, and nothing found here links the report to it: the scratch store was created at 11:56:46 in the trial boot and reported itself normally.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+NOT REPRODUCED AND NO CAUSE ESTABLISHED. The report was the home Vita refusing TCP on 22 while answering ping, fixed by relaunching the app.
+
+What the record shows. The two surviving log generations cover 2026-11-21 17:25:39 onward as ONE app session from 17:25:39 to 23:38:10 (569 lines, one `=== VitaSSHd starting`), with the reported 19:36 sitting inside a stretch that holds no lines at all. `scripts/log_boot_windows.py` dates the kernel boot from each line's uptime field to 17:23:38..42 on 11-21 and no session disagrees, so there was no reboot and no app restart in the surviving record; the silence is the device awake and idle, established from the kernel clock advancing 368 minutes against 22,118 s of wall time. Ruled out for 19:36 by the absence of their own log lines: reboot, suspend, refusal at the four-session cap, crash (newest dump on the card is 2026-11-16 20:47, unchanged after the trial), and a designed exit, which the same record prints as `server thread ended, status 0x00000000` for the 23:38 updater handoff.
+
+What it does not show, and what was destroyed. `log_rotate()` keeps one generation and rotates only at `sh_log_open()`, so the boot the report describes -- refused TCP with ping alive for the minute or two after `scePowerRequestColdReset()`, which relaunches nothing -- falls in the window between the 17:23:38..42 boot and the 17:25:39 first line, in the generation the 00:15 rotation overwrote. That state is explained and is not a defect: nothing launches the title after a cold reset until someone presses the icon, which the one real trial reproduced exactly (17 s of refused TCP, closed by the press).
+
+The state left standing is a listening socket the kernel destroyed while the app kept running: `on_incoming()` is the only thing that reports a failed `accept()`, so a listener that never becomes readable again yields refused TCP, no log line, and no rebuild. TASK-040 and TASK-041 both hang the rebuild off an accept failure, which is that state's missing event. One reboot trial was run (clean, full exec/sftp/scp sequence passed after the boot) plus three `NO_REBOOT=1` runs; more need a hand on the device and none were run after 2026-11-22 12:39.
+
+Handed off, not implemented here: TASK-044 (no periodic liveness line, so a silent window in the log cannot be read), TASK-045 (the listener state above), TASK-046 (a peer that vanishes without FIN/RST holds one of four slots indefinitely -- four SIGSTOPed clients held all four for 140 s and reproduce the report's shape for a user).
+
+Tools left behind: `scripts/log_boot_windows.py` (boot windows and both controls, used by the trial harness into boot-windows.txt) and `scripts/probe_boot_trial.sh`, whose log pulls now go by sftp with a `cat` fallback -- `cat` of the 746,560-byte log came back short 5 times in 25, cut by the 30 s stall guard, which is the guard working and a hazard only for evidence gathering.
+<!-- SECTION:FINAL_SUMMARY:END -->
